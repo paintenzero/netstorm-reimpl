@@ -1,0 +1,21 @@
+[package]
+name = "ns_net"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[dependencies]
+ns_sim = { workspace = true }
+matchbox_socket = "0.15"
+matchbox_signaling = "0.15"
+matchbox_protocol = { version = "0.15", features = ["json"] }
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws"] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
+async-tungstenite = { version = "0.35", features = ["smol-runtime", "futures-rustls-webpki-roots"] }
+smol = "2"
+hmac = "0.12"
+sha1 = "0.10"
+md-5 = "0.10"
+base64 = "0.22"
+futures = "0.3"

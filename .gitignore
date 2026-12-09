@@ -1,0 +1,51 @@
+# Build output
+target/
+
+# Test and autotest output
+autotest.png
+autotest.json
+autotest-overview.png
+netstorm-*.png
+
+# Built binaries and debug files
+*.exe
+*.dll
+*.so
+*.dylib
+*.a
+*.lib
+*.o
+*.obj
+*.pdb
+*.rlib
+*.wasm
+
+# Original NetStorm data (copyrighted; never commit)
+game/
+d/
+*.tarc
+*.shp
+*.smk
+*.wav
+*.bmp
+*.gif
+*.pcx
+*.hlp
+*.cfg
+*.val
+*.ver
+
+# Images, audio and archives
+*.png
+*.jpg
+*.jpeg
+*.ogg
+*.mp3
+*.zip
+*.7z
+*.rar
+*.iso
+
+# Local settings
+options.ini
+.env

@@ -1,0 +1,19 @@
+[package]
+name = "ns_game"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "netstorm"
+path = "src/main.rs"
+
+[dependencies]
+bevy = { workspace = true }
+ns_formats = { workspace = true }
+ns_sim = { workspace = true }
+ns_net = { workspace = true }
+
+[dev-dependencies]
+# The audio backend Bevy uses, to measure the stereo output in tests.
+rodio = { version = "=0.22.2", default-features = false }

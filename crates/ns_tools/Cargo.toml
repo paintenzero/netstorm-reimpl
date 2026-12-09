@@ -1,0 +1,13 @@
+[package]
+name = "ns_tools"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "nstool"
+path = "src/main.rs"
+
+[dependencies]
+ns_formats = { workspace = true }
+png = { workspace = true }

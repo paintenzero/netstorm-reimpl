@@ -1,0 +1,25 @@
+[workspace]
+resolver = "2"
+members = ["crates/ns_formats", "crates/ns_sim", "crates/ns_net", "crates/ns_game", "crates/ns_tools"]
+
+[workspace.package]
+edition = "2021"
+version = "0.1.0"
+license = "MIT"
+
+
+[workspace.dependencies]
+ns_formats = { path = "crates/ns_formats" }
+ns_sim = { path = "crates/ns_sim" }
+ns_net = { path = "crates/ns_net" }
+bevy = { version = "0.20.1", default-features = false, features = ["2d", "ui", "audio", "wav"] }
+gif = "0.14"
+png = "0.18"
+
+# Fast enough debug builds: optimise dependencies, keep our crates debuggable.
+[profile.dev]
+opt-level = 1
+[profile.dev.package."*"]
+opt-level = 3
+# Without this the debug executable passes 2 GB, which Windows will not load.
+debug = false
