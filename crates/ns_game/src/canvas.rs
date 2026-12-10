@@ -14,7 +14,7 @@ use bevy::asset::{embedded_asset, embedded_path, AssetPath};
 use bevy::camera::visibility::RenderLayers;
 use bevy::camera::{ImageRenderTarget, RenderTarget};
 use bevy::prelude::*;
-use bevy::render::render_resource::{AsBindGroup, Extent3d, TextureFormat};
+use bevy::render::render_resource::{AsBindGroup, TextureFormat};
 use bevy::shader::ShaderRef;
 use bevy::sprite_render::{AlphaMode2d, Material2d, Material2dPlugin};
 use bevy::window::PrimaryWindow;
@@ -111,6 +111,7 @@ fn fit(
     mut canvas: ResMut<Canvas>,
     mut images: ResMut<Assets<Image>>,
     mut materials: ResMut<Assets<CanvasMaterial>>,
+    mut targets: Query<&mut RenderTarget>,
     quads: Query<&MeshMaterial2d<CanvasMaterial>>,
     mut transforms: Query<&mut Transform>,
     window: Query<&Window, With<PrimaryWindow>>,
@@ -119,13 +120,26 @@ fn fit(
     let size = UVec2::new(canvas_width(win), SCREEN_H as u32);
     if size != canvas.size {
         canvas.size = size;
-        if let Some(mut image) = images.get_mut(&canvas.image) {
-            image.resize(Extent3d { width: size.x, height: size.y, depth_or_array_layers: 1 });
+        // A render target cannot be resized in place: the camera and the
+        // material would keep drawing to and sampling the old texture, and
+        // the screen would stay on the last frame drawn into it. Make a new
+        // image and point both at it.
+        let old = canvas.image.clone();
+        let image = images.add(Image::new_target_texture(size.x, size.y, TextureFormat::Bgra8UnormSrgb, None));
+        for mut target in &mut targets {
+            if let RenderTarget::Image(t) = &mut *target {
+                if t.handle == old {
+                    t.handle = image.clone();
+                }
+            }
         }
-        // Touching the material rebinds the resized texture.
         if let Ok(m) = quads.get(canvas.quad) {
-            let _ = materials.get_mut(&m.0);
+            if let Some(mut material) = materials.get_mut(&m.0) {
+                material.canvas = image.clone();
+            }
         }
+        images.remove(&old);
+        canvas.image = image;
     }
     if win.size() != canvas.window {
         canvas.window = win.size();
