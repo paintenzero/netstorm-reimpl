@@ -42,7 +42,7 @@ fn buttons() -> Vec<Button> {
 }
 
 fn line(kind: LineKind, spans: Vec<(String, Color, bool)>, link: Option<String>) -> Line {
-    Line { kind, spans, icon: None, link, inline: None }
+    Line { kind, spans, icon: None, link, inline: Vec::new() }
 }
 
 fn gap() -> Line {
@@ -107,7 +107,7 @@ fn topic(sprites: &Sprites, file: &str, help: &HelpFile, i: usize) -> Doc {
     let mut skipped_title = false;
     for l in &t.lines {
         if let Some(n) = l.picture {
-            lines.push(Line { kind: LineKind::Body, spans: Vec::new(), icon: Some((format!("@hlp:{file}"), n.to_string())), link: None, inline: None });
+            lines.push(Line { kind: LineKind::Body, spans: Vec::new(), icon: Some((format!("@hlp:{file}"), n.to_string())), link: None, inline: Vec::new() });
             continue;
         }
         let text: String = l.spans.iter().map(|s| s.text.as_str()).collect();

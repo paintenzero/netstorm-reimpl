@@ -66,8 +66,14 @@ fn ai_skirmish_with_original_rules() {
     // Forty minutes: under the original's bridge scan the open ends of a
     // bridge crumble, so the way across takes a while.
     for _ in 0..TICK_HZ * 60 * 40 {
-        for e in w.step(&[]) {
+        let events = w.step(&[]);
+        // Two computer players may choose overlapping pieces from the same
+        // board in one step: the second is refused, as it would be between
+        // players over the network.
+        let raced = |by: u8| events.iter().any(|e| matches!(e, Event::BridgePlaced { player, .. } if *player != by));
+        for e in events.clone() {
             match e {
+                Event::Rejected { player, ref reason } if reason == "bridges go over open sky" && raced(player) => {}
                 Event::BridgePlaced { .. } => bridges += 1,
                 Event::Placed { .. } => placed += 1,
                 Event::Fired { .. } => shots += 1,
@@ -516,6 +522,21 @@ fn guns_pause_between_shots() {
         let (l, d, end) = disc_spin(dx, dy, DISC_REST);
         assert!((54..=66).contains(&l) && (30..=120).contains(&d), "{dx},{dy}: {l} {d}");
         assert!((end - DISC_REST).abs() < 30_000, "comes to rest near 270: {end}");
+        // Its arm: curled as it starts, flung out for the last half turn
+        // and at the throw, 30 degrees short of the target's bearing,
+        // curled again after, and at rest where the disc stops.
+        use ns_sim::world::{angle_of, disc_pose};
+        assert_eq!(disc_pose(dx, dy, DISC_REST, 0), (DISC_REST, false));
+        assert!(!disc_pose(dx, dy, DISC_REST, 1).1);
+        let (at, flung) = disc_pose(dx, dy, DISC_REST, l);
+        assert!(flung, "{dx},{dy}: flung out at the throw");
+        let off = (angle_of(dx, -dy) - 30_000 - at).rem_euclid(360_000);
+        // Within the tick's turn it lets go on.
+        assert!(off < 5_000 || off > 300_000, "{dx},{dy}: thrown at {at}");
+        let flung_ticks = (1..=l).filter(|&t| disc_pose(dx, dy, DISC_REST, t).1).count() as i64;
+        assert!((2..=l / 2).contains(&flung_ticks), "{dx},{dy}: flung {flung_ticks} of {l}");
+        assert!(!disc_pose(dx, dy, DISC_REST, l + 1).1);
+        assert_eq!(disc_pose(dx, dy, DISC_REST, l + d + 50), (end, false));
     }
 }
 
@@ -1030,4 +1051,131 @@ fn the_disc_turns_super_ally_on() {
     assert_eq!(data.setup_value("superAlly").as_deref(), Some("1"));
     assert_eq!(data.setup_value("cursorSnapToGrid").as_deref(), Some("1"), "quotes taken off");
     assert!(Rules::from_data(&data).super_ally);
+}
+
+/// "You may Salvage any unit": a Workshop (Tutorial 4 salvages one to make
+/// room for the Altar) and a Temple go too, a quarter back; the Priest and
+/// his Altar stay.
+#[test]
+fn workshops_and_temples_can_be_salvaged() {
+    let Some(r) = rules() else { return };
+    for t in ["sunfactory", "rainfactory", "windfactory", "thunderfactory", "outpost", "windvortex", "suncannon"] {
+        assert!(r.get(t).unwrap().salvageable(), "{t}");
+    }
+    for t in ["priest", "altar", "dais"] {
+        assert!(r.get(t).is_none_or(|u| !u.salvageable()), "{t}");
+    }
+    let mut w = World::new(r.clone(), 70, 70, 5);
+    let a = w.add_player("a", "blue", 1, 0, false);
+    w.add_island(2, 2, 50, 50, Some(a));
+    let priest = w.spawn("priest", Some(a), 3, 3).unwrap();
+    let shop = w.spawn("sunfactory", Some(a), 30, 30).unwrap();
+    let temple = w.spawn("windvortex", Some(a), 10, 10).unwrap();
+    for id in [shop, temple] {
+        w.entities.get_mut(&id).unwrap().built_permille = 1000;
+    }
+    w.step(&[]);
+    for (id, gain) in [(shop, r.get("sunfactory").unwrap().cost / 4), (temple, r.get("windvortex").unwrap().cost / 4)] {
+        assert_eq!(w.salvage_value(id), gain);
+        let before = w.player(a).unwrap().storm_power;
+        w.step(&[Command { player: a, kind: CommandKind::Sell { entity: id } }]);
+        assert!(!w.entities.contains_key(&id));
+        assert_eq!(w.player(a).unwrap().storm_power, before + gain);
+    }
+    w.step(&[Command { player: a, kind: CommandKind::Sell { entity: priest } }]);
+    assert!(w.entities.contains_key(&priest), "the Priest is not for sale");
+}
+
+/// A captive chained on an Altar, its Priest sent there by a click on it:
+/// he walks round to his places and the runes are raised.
+#[test]
+fn a_priest_sent_to_his_altar_begins_the_rite() {
+    let Some(r) = rules() else { return };
+    let mut w = World::new(r.clone(), 70, 70, 5);
+    let a = w.add_player("a", "blue", 1, 0, false);
+    let b = w.add_player("b", "red", 2, 0, false);
+    w.add_island(2, 2, 50, 50, Some(a));
+    w.add_island(56, 56, 10, 10, Some(b));
+    let pa = w.spawn("priest", Some(a), 30, 24).unwrap();
+    let pb = w.spawn("priest", Some(b), 60, 60).unwrap();
+    let altar = w.spawn("altar", Some(a), 20, 20).unwrap();
+    w.entities.get_mut(&altar).unwrap().built_permille = 1000;
+    let (px, py) = w.platform(altar).unwrap();
+    {
+        let c = w.entities.get_mut(&pb).unwrap();
+        c.stunned = true;
+        c.held_by = Some(altar);
+        c.x = px;
+        c.y = py;
+    }
+    w.step(&[]);
+    for (x, y) in [(px, py), (px, py - 2), (20, 20), (26, 26)] {
+        let mut t = w.clone();
+        t.step(&[Command { player: a, kind: CommandKind::Order { entity: pa, x, y } }]);
+        assert_eq!(t.entities[&pa].job, ns_sim::world::Job::Attend(altar), "a click at ({x}, {y})");
+        let mut began = false;
+        for _ in 0..TICK_HZ * 30 {
+            t.step(&[]);
+            if t.entities[&altar].ritual > 0 {
+                began = true;
+                break;
+            }
+        }
+        let p = &t.entities[&pa];
+        assert!(began, "the rite begins (click at ({x}, {y}); Priest at ({}, {}), chant cell {:?})", p.x, p.y, t.chant_cell(altar));
+    }
+}
+
+/// Nothing invisible on the board: every cell that names a unit has that
+/// unit on it, through a long AI battle.
+#[test]
+fn no_cell_names_a_unit_not_there() {
+    let Some(r) = rules() else { return };
+    for seed in [2024u64, 7, 99] {
+        let mut w = MatchSetup::skirmish(seed, 0, 2).build(r.clone());
+        let mut first: Option<(u64, Vec<(i32, i32, u32, &'static str)>)> = None;
+        for _ in 0..TICK_HZ * 60 * 25 {
+            w.step(&[]);
+            if w.tick % 10 == 0 && first.is_none() {
+                let bad = w.stale_cells();
+                if !bad.is_empty() {
+                    let info: Vec<_> = bad.iter().take(5).map(|&(x, y, id, why)| (x, y, id, why)).collect();
+                    for &(x, y, id, why) in &info {
+                        let e = w.entities.get(&id).map(|e| format!("{} at ({}, {}) job {:?} held {:?} path {:?}", e.type_name, e.x, e.y, e.job, e.held_by, e.path.iter().rev().take(3).collect::<Vec<_>>()));
+                        eprintln!("seed {seed} tick {}: ({x}, {y}) {why}: {id} {e:?}", w.tick);
+                    }
+                    first = Some((w.tick, info));
+                }
+            }
+            if w.winner.is_some() {
+                break;
+            }
+        }
+        assert!(first.is_none(), "seed {seed}: {first:?}");
+    }
+}
+
+/// A tower still going up neither takes a shot across it nor draws fire:
+/// only a finished one does.
+#[test]
+fn an_unfinished_tower_shields_nothing() {
+    use ns_sim::world::Target;
+    let Some(r) = rules() else { return };
+    let mut w = World::new(r.clone(), 80, 80, 5);
+    let a = w.add_player("a", "blue", 1, 0, false);
+    let b = w.add_player("b", "red", 2, 0, false);
+    w.add_island(2, 2, 70, 70, Some(a));
+    w.spawn("priest", Some(a), 3, 3);
+    w.spawn("priest", Some(b), 70, 70);
+    let disc = w.spawn("sunarcher", Some(a), 50, 20).unwrap();
+    // An Aerial Attacker, which an archer takes before what is nearer.
+    let target = w.spawn("sunflyer", Some(b), 58, 21).unwrap();
+    let tower = w.spawn("sunblocker", Some(b), 54, 20).unwrap();
+    w.entities.get_mut(&tower).unwrap().built_permille = 0;
+    assert_eq!(w.aim(disc).map(|t| t.0), Some(Target::Entity(target)), "shot past the tower going up");
+    w.entities.get_mut(&disc).unwrap().shot_at = Some(Target::Entity(target));
+    w.new_blocker(tower);
+    assert_eq!(w.entities[&disc].shot_at, Some(Target::Entity(target)));
+    w.entities.get_mut(&tower).unwrap().built_permille = 1000;
+    assert_eq!(w.aim(disc).map(|t| t.0), Some(Target::Entity(tower)), "finished, it takes the shot");
 }

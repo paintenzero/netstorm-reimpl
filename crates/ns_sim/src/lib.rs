@@ -392,6 +392,25 @@ mod tests {
         assert!(!w.victorious(a) && !w.victorious(b));
     }
 
+    /// A bridge does not join the island at an edge farm, which takes its
+    /// cell (`dropBlocking`); at bare rim beside it, it does.
+    #[test]
+    fn no_bridge_joins_an_edge_farm() {
+        let mut w = World::new(Arc::new(Rules::builtin()), 30, 20, 1);
+        let p = w.add_player("a", "blue", 0, 5000, false);
+        w.add_island(2, 2, 5, 5, Some(p));
+        w.spawn("priest", Some(p), 3, 3);
+        w.step(&[]);
+        assert_eq!(w.pieces(p)[0], Some(bridge::SINGLE));
+        assert_eq!(w.can_bridge(p, 0, 7, 4, 0), Ok(()));
+        for y in 3..6 {
+            w.cells[(y * w.width + 6) as usize].farm = true;
+        }
+        assert_eq!(w.can_bridge(p, 0, 7, 4, 0), Err("must touch your territory".into()));
+        w.cells[(5 * w.width + 6) as usize].farm = false;
+        assert_eq!(w.can_bridge(p, 0, 7, 4, 0), Ok(()), "the rim cell below is bare");
+    }
+
     #[test]
     fn bridges_extend_and_collapse() {
         let rules = Arc::new(Rules::builtin());
@@ -841,6 +860,168 @@ mod tests {
         (w, a, b, pa, altar, golem, pb)
     }
 
+    /// A walker standing on the Altar's platform (its own Priest, say,
+    /// after tending it) does not keep the captive out: walkers share
+    /// cells, and the carrier walks in all the same.
+    #[test]
+    fn a_captive_is_chained_with_someone_on_the_platform() {
+        let (mut w, a, _b, pa, altar, golem, pb) = capture_board();
+        let (px, py) = w.platform(altar).unwrap();
+        w.entities.get_mut(&pa).unwrap().job = Job::Go(px, py);
+        for _ in 0..TICK_HZ * 30 {
+            w.step(&[]);
+        }
+        assert_eq!((w.entities[&pa].x, w.entities[&pa].y), (px, py), "the Priest stands on the platform");
+        assert_eq!(w.walker_at(px, py), Some(pa));
+        let p = w.entities.get_mut(&pb).unwrap();
+        p.hp = 40 * crate::rules::MILLI;
+        p.stunned = true;
+        order(&mut w, a, golem, 24, 6);
+        let mut chained = false;
+        for _ in 0..TICK_HZ * 60 {
+            chained |= w.step(&[]).iter().any(|e| matches!(e, Event::Chained { .. }));
+            if chained {
+                break;
+            }
+        }
+        assert!(chained, "the Golem brings him in past the Priest");
+        assert_eq!(w.entities[&pb].held_by, Some(altar));
+        // A click on the Altar's middle sends the Priest to the rite,
+        // the Golem that brought the captive there or not.
+        for _ in 0..TICK_HZ * 3 {
+            w.step(&[]);
+        }
+        assert_ne!((w.entities[&golem].x, w.entities[&golem].y), (px, py), "the Golem walks back out");
+        order(&mut w, a, pa, px, py);
+        assert_eq!(w.entities[&pa].job, Job::Attend(altar));
+    }
+
+    /// A Golem holding a captive, sent by a click on the Altar where its
+    /// own Priest stands, takes the captive there (the Altar was built
+    /// after the capture, as in Tactical Combat).
+    #[test]
+    fn a_click_on_the_altar_brings_the_captive_past_whoever_stands_there() {
+        let (mut w, a, _b, pa, altar, golem, pb) = capture_board();
+        // The Altar is not there yet when the Priest is caught.
+        let (ax, ay) = (w.entities[&altar].x, w.entities[&altar].y);
+        let kept = w.entities[&altar].clone();
+        w.remove_entity(altar);
+        let p = w.entities.get_mut(&pb).unwrap();
+        p.hp = 40 * crate::rules::MILLI;
+        p.stunned = true;
+        order(&mut w, a, golem, 24, 6);
+        for _ in 0..TICK_HZ * 60 {
+            w.step(&[]);
+            if w.entities[&golem].rider.is_some() && w.entities[&golem].job == Job::Idle {
+                break;
+            }
+        }
+        assert_eq!(w.entities[&golem].rider, Some(pb), "caught");
+        assert_eq!(w.entities[&golem].job, Job::Idle, "with nowhere to take him");
+        let altar = w.spawn(&kept.type_name, Some(a), ax, ay).unwrap();
+        w.entities.get_mut(&altar).unwrap().built_permille = 1000;
+        // Its Priest stands on the Altar's middle.
+        let (px, py) = w.platform(altar).unwrap();
+        w.entities.get_mut(&pa).unwrap().job = Job::Go(px, py);
+        for _ in 0..TICK_HZ * 30 {
+            w.step(&[]);
+        }
+        assert_eq!(w.walker_at(px, py), Some(pa));
+        order(&mut w, a, golem, px, py);
+        assert_eq!(w.entities[&golem].job, Job::Imprison(Some(altar)));
+        let mut chained = false;
+        for _ in 0..TICK_HZ * 60 {
+            chained |= w.step(&[]).iter().any(|e| matches!(e, Event::Chained { .. }));
+            if chained {
+                break;
+            }
+        }
+        assert!(chained);
+    }
+
+    /// A walker sent onto an edge farm (inland it looks like any grass)
+    /// goes to the nearest cell it may stand on instead of refusing.
+    #[test]
+    fn a_walker_sent_onto_a_farm_goes_beside_it() {
+        let (mut w, a, _b, _pa, _altar, golem, _pb) = capture_board();
+        for (x, y) in [(10, 4), (11, 4), (10, 5), (11, 5)] {
+            w.cells[(y * w.width + x) as usize].farm = true;
+        }
+        let ev = order(&mut w, a, golem, 10, 4);
+        assert!(!ev.iter().any(|e| matches!(e, Event::Rejected { .. })), "{ev:?}");
+        let Job::Go(x, y) = w.entities[&golem].job else { panic!("{:?}", w.entities[&golem].job) };
+        assert!(w.walkable(x, y, golem) && (x - 10).abs() <= 1 && (y - 4).abs() <= 1, "({x}, {y})");
+    }
+
+    /// Nothing is built on a bridge: on the island, or off the bridge's
+    /// end over open sky.
+    /// A bridge end with another bridge laid alongside it, not joined to
+    /// it, is still an end: a weapon goes straight on off it.
+    #[test]
+    fn a_bridge_end_beside_another_bridge_holds_a_weapon() {
+        let mut w = World::new(Arc::new(Rules::builtin()), 40, 20, 3);
+        let a = w.add_player("a", "blue", 0, 0, false);
+        w.add_island(1, 1, 5, 5, Some(a));
+        // An arm east off the island, open all round.
+        for x in 6..13 {
+            w.lay_bridge_cell(x, 2, a);
+            w.cell_mut(x, 2).letter = b'A';
+        }
+        // A stub down from it, open only north, the arm's end.
+        w.lay_bridge_cell(10, 3, a);
+        w.cell_mut(10, 3).letter = b'N';
+        // Another bridge down beside it, north-south.
+        for y in 3..7 {
+            w.lay_bridge_cell(9, y, a);
+            w.cell_mut(9, y).letter = b'J';
+        }
+        w.step(&[]);
+        let r = w.rules.get("sunBlocker").unwrap().clone();
+        assert_eq!(w.can_rest(a, &r, 10, 4), Ok(()), "straight on off the stub");
+        // Off the side of the north-south bridge, below the stub, no.
+        assert!(w.can_rest(a, &r, 10, 5).is_err());
+    }
+
+    /// A weapon over open sky hangs off the island or a bridge's end; the
+    /// ground another weapon made under itself is neither.
+    #[test]
+    fn a_weapon_does_not_hang_off_another_weapon() {
+        let (mut w, a, ..) = capture_board();
+        let r = w.rules.get("sunCannon").unwrap().clone();
+        w.players[0].stock = vec!["sunCannon".into()];
+        w.players[0].storm_power = 5000;
+        // Off the island's east side (x 15), over the sky.
+        assert_eq!(w.can_rest(a, &r, 16, 10), Ok(()));
+        w.step(&[Command { player: a, kind: CommandKind::Build { type_name: "sunCannon".into(), x: 16, y: 10, facing: 0 } }]);
+        assert!(w.cell(18, 11).unwrap().occupant.is_some(), "the first cannon is down");
+        // Beside it, touching only its ground.
+        assert_eq!(w.can_rest(a, &r, 19, 10), Err("Units go on an island or off the end of a bridge, not its side".into()));
+        // Still beside the island, below it.
+        assert_eq!(w.can_rest(a, &r, 16, 13), Ok(()));
+    }
+
+    #[test]
+    fn nothing_is_built_on_a_bridge() {
+        let (w, a, ..) = capture_board();
+        let r = w.rules.get("sunCannon").unwrap().clone();
+        assert!(r.creates_island);
+        // Over the bridge (16..21, 6).
+        assert_eq!(w.can_rest(a, &r, 17, 5), Err("can't build on a bridge".into()));
+        // On the island, clear of the Altar.
+        assert_eq!(w.can_rest(a, &r, 13, 11), Ok(()));
+        // An edge farm's patch, which inland looks like any grass, does
+        // not stop it; the building takes the patch, so none is left
+        // unwalkable under it.
+        let mut w = w;
+        w.cells[(12 * w.width + 14) as usize].farm = true;
+        assert_eq!(w.can_rest(a, &r, 13, 11), Ok(()));
+        w.players[0].stock = vec!["sunCannon".into()];
+        w.players[0].storm_power = 5000;
+        w.step(&[Command { player: a, kind: CommandKind::Build { type_name: "sunCannon".into(), x: 13, y: 11, facing: 0 } }]);
+        let c = w.cell(14, 12).unwrap();
+        assert!(!c.farm && c.occupant.is_some_and(|o| w.entities[&o].type_name == "sunCannon"), "{c:?}");
+    }
+
     #[test]
     fn a_golem_carries_off_an_immobilized_priest_to_be_sacrificed() {
         let (mut w, a, b, pa, altar, golem, pb) = capture_board();
@@ -1019,6 +1200,105 @@ mod tests {
         }
         assert_eq!((w.entities[&p].x, w.entities[&p].y), (12, 5));
         assert_eq!((w.entities[&g].x, w.entities[&g].y), (3, 5));
+    }
+
+    /// A walker sent off again mid-errand finishes the step under way and
+    /// walks on from there: never more than a cell at a time.
+    #[test]
+    fn a_walker_ordered_again_walks_on_from_its_next_cell() {
+        let mut w = World::new(Arc::new(Rules::builtin()), 40, 20, 3);
+        let a = w.add_player("a", "blue", 0, 0, false);
+        w.add_island(2, 3, 20, 12, Some(a));
+        w.spawn("priest", Some(a), 3, 4).unwrap();
+        let g = w.spawn("sunwalker", Some(a), 4, 12).unwrap();
+        order(&mut w, a, g, 20, 12);
+        for k in 0..TICK_HZ * 6 {
+            if k % 7 == 3 {
+                let (x, y) = if k % 2 == 0 { (20, 4) } else { (4, 4) };
+                order(&mut w, a, g, x, y);
+            } else {
+                let before = (w.entities[&g].x, w.entities[&g].y);
+                w.step(&[]);
+                let e = &w.entities[&g];
+                assert!((e.x - before.0).abs() <= 1 && (e.y - before.1).abs() <= 1, "jumped from {before:?} to {:?}", (e.x, e.y));
+                if let Some(&(nx, ny)) = e.path.last() {
+                    assert!((nx - e.x).abs() <= 1 && (ny - e.y).abs() <= 1, "steps from {:?} to {:?}", (e.x, e.y), (nx, ny));
+                }
+            }
+        }
+    }
+
+    /// Golems sharing a one-cell bridge to a geyser keep bringing crystals.
+    #[test]
+    fn golems_share_a_bridge_to_a_geyser() {
+        let mut w = World::new(Arc::new(Rules::builtin()), 40, 20, 3);
+        let a = w.add_player("a", "blue", 0, 0, false);
+        w.add_island(2, 3, 12, 12, Some(a));
+        w.spawn("priest", Some(a), 3, 4).unwrap();
+        w.spawn("altar", Some(a), 6, 7);
+        w.add_island(18, 3, 4, 4, None);
+        w.spawn("geyser", None, 19, 4).unwrap();
+        w.geyser_yield = 1_000_000;
+        for x in 14..18 {
+            w.lay_bridge_cell(x, 5, a);
+        }
+        let golems: Vec<u32> = (0..4).map(|k| w.spawn("sunwalker", Some(a), 8 + k, 4).unwrap()).collect();
+        for &g in &golems {
+            order(&mut w, a, g, 20, 5);
+        }
+        let mut delivered = vec![0; golems.len()];
+        for t in 0..TICK_HZ * 240 {
+            // Sent again while on their way, as a player clicks the geyser
+            // once more.
+            if t % (TICK_HZ * 9) == TICK_HZ * 2 {
+                for &g in &golems {
+                    order(&mut w, a, g, 20, 5);
+                }
+            }
+            for e in w.step(&[]) {
+                if let Event::CrystalTaken { id } = e {
+                    if let Some(k) = golems.iter().position(|&g| g == id) {
+                        delivered[k] += 1;
+                    }
+                }
+            }
+        }
+        assert!(delivered.iter().all(|&n| n >= 3), "crystals taken by each golem: {delivered:?}");
+    }
+
+    /// Many Golems crossing each other's way between a Temple and a geyser,
+    /// sent off again now and then: none stands stuck with an errand.
+    #[test]
+    fn golems_crossing_paths_never_stick() {
+        let mut w = World::new(Arc::new(Rules::builtin()), 50, 30, 3);
+        let a = w.add_player("a", "blue", 0, 0, false);
+        w.add_island(2, 2, 40, 24, Some(a));
+        w.spawn("priest", Some(a), 3, 3).unwrap();
+        w.spawn("altar", Some(a), 5, 12);
+        let g = w.spawn("geyser", None, 34, 12).unwrap();
+        w.geyser_yield = 1_000_000;
+        let golems: Vec<u32> = (0..6).map(|k| w.spawn("sunwalker", Some(a), 16 + 2 * k, 6 + 3 * (k % 3)).unwrap()).collect();
+        let mut last: Vec<((i32, i32), u64)> = golems.iter().map(|id| ((w.entities[id].x, w.entities[id].y), 0)).collect();
+        let mut rng = 12345u64;
+        for t in 0..TICK_HZ as u64 * 300 {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            if t % 37 == 0 {
+                let k = (rng >> 33) as usize % golems.len();
+                order(&mut w, a, golems[k], 35, 13);
+            } else {
+                w.step(&[]);
+            }
+            assert!(w.entities.contains_key(&g));
+            for (k, id) in golems.iter().enumerate() {
+                let e = &w.entities[id];
+                let here = (e.x, e.y);
+                if here != last[k].0 || e.moving() && e.progress > 0 || e.wait > 0 || e.job == Job::Idle {
+                    last[k] = (here, t);
+                } else {
+                    assert!(t - last[k].1 < TICK_HZ as u64 * 10, "golem {k} stuck at {here:?} since {}: {:?} next {:?} blocked {}", last[k].1, e.job, e.path.last(), e.blocked);
+                }
+            }
+        }
     }
 
     #[test]

@@ -311,7 +311,7 @@ pub fn build_with(page: &Page, game: Option<&Game>, sprites: &Sprites, globals: 
                     doc.title = r.description.clone();
                 }
                 // The encyclopedia picture (the type's `help` frame).
-                doc.lines.insert(0, Line { kind: LineKind::Body, spans: Vec::new(), icon: Some((r.name.clone(), "help".into())), link: None, inline: None });
+                doc.lines.insert(0, Line { kind: LineKind::Body, spans: Vec::new(), icon: Some((r.name.clone(), "help".into())), link: None, inline: Vec::new() });
             }
             doc
         }
@@ -421,11 +421,11 @@ pub fn tell_tip(next_tip: &mut u32, arg: &str) -> Option<Page> {
 }
 
 fn text_line(s: String, c: Color) -> Line {
-    Line { kind: LineKind::Body, spans: vec![(s, c, false)], icon: None, link: None, inline: None }
+    Line { kind: LineKind::Body, spans: vec![(s, c, false)], icon: None, link: None, inline: Vec::new() }
 }
 
 fn gap() -> Line {
-    Line { kind: LineKind::Gap, spans: Vec::new(), icon: None, link: None, inline: None }
+    Line { kind: LineKind::Gap, spans: Vec::new(), icon: None, link: None, inline: Vec::new() }
 }
 
 /// The player list and player pages, from the live match.
@@ -450,7 +450,7 @@ fn generated(page: &Page, game: &Game) -> Doc {
                 if !p.alive {
                     spans.push((" - Priest dead".into(), markup::RED, false));
                 }
-                lines.push(Line { kind: LineKind::Body, spans, icon: None, link: Some(format!("player:{}", p.id)), inline: None });
+                lines.push(Line { kind: LineKind::Body, spans, icon: None, link: Some(format!("player:{}", p.id)), inline: Vec::new() });
             }
             Doc { title: "Battle Statistics".into(), lines, ..Doc::default() }
         }
@@ -461,9 +461,9 @@ fn generated(page: &Page, game: &Game) -> Doc {
                 spans: vec![("Colour: ".into(), WHITE, true), (p.color.clone(), player_color(&p.color), true)],
                 icon: None,
                 link: None,
-                inline: None,
+                inline: Vec::new(),
             }];
-            let row = |k: &str, v: String| Line { kind: LineKind::Body, spans: vec![(k.to_string(), WHITE, true), (v, YELLOW, true)], icon: None, link: None, inline: None };
+            let row = |k: &str, v: String| Line { kind: LineKind::Body, spans: vec![(k.to_string(), WHITE, true), (v, YELLOW, true)], icon: None, link: None, inline: Vec::new() };
             if online {
                 lines.push(row("Status: ", "Online".into()));
             }
@@ -471,7 +471,7 @@ fn generated(page: &Page, game: &Game) -> Doc {
             // Multiplayer play: the Rank the player brought (`rankHelp`).
             if w.multiplayer && !p.basics.is_empty() {
                 let mut l = row("Rank: ", String::new());
-                l.inline = Some((RANK_PICTURE.into(), p.rank.to_string(), "Rank: ".len()));
+                l.inline = vec![(RANK_PICTURE.into(), p.rank.to_string(), "Rank: ".len())];
                 lines.push(l);
             }
             lines.push(row("Allied with ", allied_with(game, *pid)));
@@ -509,7 +509,7 @@ fn generated(page: &Page, game: &Game) -> Doc {
                 if !state.is_empty() {
                     spans.push((format!("   {state}"), YELLOW, false));
                 }
-                lines.push(Line { kind: LineKind::Body, spans, icon: Some((RANK_PICTURE.into(), p.rank.to_string())), link: Some(format!("player:{}", p.id)), inline: None });
+                lines.push(Line { kind: LineKind::Body, spans, icon: Some((RANK_PICTURE.into(), p.rank.to_string())), link: Some(format!("player:{}", p.id)), inline: Vec::new() });
             }
             lines.push(gap());
             lines.push(text_line("Click a player for details; right-click a building for its owner's menu.".into(), WHITE));
@@ -566,26 +566,6 @@ fn icon_scale(line: &Line, i: &SpriteImage, text_w: f32) -> f32 {
     (140.0 / i.w as f32).min(122.0 / i.h as f32).min(1.0)
 }
 
-/// Splits styled text after `at` characters.
-fn split_spans(spans: &[(String, Color)], at: usize) -> (Vec<(String, Color)>, Vec<(String, Color)>) {
-    let (mut head, mut tail) = (Vec::new(), Vec::new());
-    let mut n = 0;
-    for (s, c) in spans {
-        let len = s.chars().count();
-        if n + len <= at {
-            head.push((s.clone(), *c));
-        } else if n >= at {
-            tail.push((s.clone(), *c));
-        } else {
-            let k = at - n;
-            head.push((s.chars().take(k).collect(), *c));
-            tail.push((s.chars().skip(k).collect(), *c));
-        }
-        n += len;
-    }
-    (head, tail)
-}
-
 /// A line's text as the viewer draws it, measured with the original's
 /// fonts where GDI is at hand ([`crate::gdifont::measure`]): its widest row
 /// and its height, wrapped at `wrap` (a quote's text is 28 narrower).
@@ -604,6 +584,127 @@ fn gdi_size(l: &Line, wrap: Option<f32>) -> Option<(f32, f32)> {
     let style = crate::gdifont::Style::from_em(crate::gump::Face::Sans, size, bold);
     let (w, h) = crate::gdifont::measure(&spans, &style, wrap.map(|w| (w - quote).max(1.0).floor() as u32))?;
     Some((w as f32 + quote, h as f32))
+}
+
+/// Width of `s` in the viewer's sans face: measured with GDI, else
+/// estimated.
+fn span_width(s: &str, size: f32, bold: bool) -> f32 {
+    let style = crate::gdifont::Style::from_em(crate::gump::Face::Sans, size, bold);
+    crate::gdifont::measure(&[(s.to_string(), [255; 4])], &style, None).map_or_else(|| text_width(s, size, bold), |(w, _)| w as f32)
+}
+
+/// A piece of a line with pictures in it, placed on its row.
+enum FlowPiece {
+    Text(Vec<(String, Color)>),
+    /// The line's `inline` picture of this index.
+    Pic(usize),
+}
+
+/// A line with pictures inside it as the viewer draws it: its words
+/// wrapped at `width`, each picture flowing with them as the next word
+/// (as `GraphicMarkup` places an inline `~[I...]` image).
+struct Flow {
+    /// (x, row, piece).
+    pieces: Vec<(f32, usize, FlowPiece)>,
+    /// Top and height of each row.
+    rows: Vec<(f32, f32)>,
+    height: f32,
+}
+
+/// The size an inline picture is drawn at: no taller than the text plus 4.
+fn inline_size(img: &SpriteImage, size: f32) -> (f32, f32) {
+    let s = ((size + 4.0) / img.h as f32).min(1.0);
+    (img.w as f32 * s, img.h as f32 * s)
+}
+
+fn flow(spans: &[(String, Color)], pics: &[(Option<(f32, f32)>, usize)], width: f32, size: f32, bold: bool) -> Flow {
+    // Words, each with the spaces after it, and the pictures between them.
+    enum Tok {
+        Word(Vec<(String, Color)>),
+        Pic(usize),
+    }
+    let mut toks: Vec<Tok> = Vec::new();
+    let mut word: Vec<(String, Color)> = Vec::new();
+    let push_char = |word: &mut Vec<(String, Color)>, ch: char, c: Color| match word.last_mut() {
+        Some(last) if last.1 == c => last.0.push(ch),
+        _ => word.push((ch.to_string(), c)),
+    };
+    let mut at = 0;
+    let mut next_pic = 0;
+    let mut chars: Vec<(char, Color)> = spans.iter().flat_map(|(s, c)| s.chars().map(move |ch| (ch, *c))).collect();
+    chars.push(('\0', Color::NONE));
+    for (ch, c) in chars {
+        while next_pic < pics.len() && pics[next_pic].1 == at {
+            if !word.is_empty() {
+                toks.push(Tok::Word(std::mem::take(&mut word)));
+            }
+            toks.push(Tok::Pic(next_pic));
+            next_pic += 1;
+        }
+        if ch == '\0' {
+            break;
+        }
+        let ends_word = word.last().is_some_and(|w| w.0.ends_with(' ')) && ch != ' ';
+        if ends_word {
+            toks.push(Tok::Word(std::mem::take(&mut word)));
+        }
+        push_char(&mut word, ch, c);
+        at += 1;
+    }
+    if !word.is_empty() {
+        toks.push(Tok::Word(word));
+    }
+    let space = (span_width("x x", size, bold) - span_width("xx", size, bold)).max(1.0);
+    let font_h = crate::gdifont::measure(&[("Ag".to_string(), [255; 4])], &crate::gdifont::Style::from_em(crate::gump::Face::Sans, size, bold), None)
+        .map_or(size + 3.0, |(_, h)| h as f32);
+    let mut pieces: Vec<(f32, usize, FlowPiece)> = Vec::new();
+    let mut row_h: Vec<f32> = vec![font_h];
+    let (mut x, mut row) = (0.0f32, 0usize);
+    for t in toks {
+        let (shown, full, h) = match &t {
+            Tok::Word(w) => {
+                let text: String = w.iter().map(|s| s.0.as_str()).collect();
+                let trimmed = text.trim_end();
+                let shown = span_width(trimmed, size, bold);
+                (shown, shown + (text.len() - trimmed.len()) as f32 * space, font_h)
+            }
+            Tok::Pic(i) => {
+                let (w, h) = pics[*i].0.unwrap_or((0.0, 0.0));
+                (w + 2.0, w + 2.0, h + 2.0)
+            }
+        };
+        if x > 0.0 && x + shown > width {
+            row += 1;
+            row_h.push(font_h);
+            x = 0.0;
+        }
+        row_h[row] = row_h[row].max(h);
+        match t {
+            Tok::Word(mut w) => {
+                if x == 0.0 {
+                    if let Some(first) = w.first_mut() {
+                        first.0 = first.0.trim_start().to_string();
+                    }
+                }
+                match pieces.last_mut() {
+                    Some((_, r, FlowPiece::Text(prev))) if *r == row => prev.extend(w),
+                    _ => pieces.push((x, row, FlowPiece::Text(w))),
+                }
+            }
+            Tok::Pic(i) => pieces.push((x + 1.0, row, FlowPiece::Pic(i))),
+        }
+        x += full;
+    }
+    let mut top = 0.0;
+    let rows = row_h
+        .iter()
+        .map(|h| {
+            let r = (top, *h);
+            top += h;
+            r
+        })
+        .collect();
+    Flow { pieces, rows, height: top }
 }
 
 /// A `$Menu` button's label width in the buttons' bold face: measured
@@ -669,12 +770,26 @@ pub fn draw_at<H: Clone + PartialEq>(l: &mut Layout<H>, t: &mut Tell, hover: Opt
     // most 600 wide, its text half as tall and scrolled. The
     // page is the text's width plus 40.
     let pics: Vec<Option<SpriteImage>> = t.doc.lines.iter().map(|line| line.icon.as_ref().and_then(|(ty, fr)| icon_image(l.sprites, l.images, ty, fr))).collect();
+    // Pictures inside lines, and the lines laid out around them.
+    let inline_pics: Vec<Vec<Option<SpriteImage>>> =
+        t.doc.lines.iter().map(|line| line.inline.iter().map(|(ty, fr, _)| icon_image(l.sprites, l.images, ty, fr)).collect()).collect();
+    let line_flow = |line: &Line, imgs: &[Option<SpriteImage>], w: f32| -> Option<Flow> {
+        if line.inline.is_empty() || line.kind == LineKind::Gap {
+            return None;
+        }
+        let size = if line.kind == LineKind::Heading { 15.0 } else { BODY };
+        let bold = line.kind == LineKind::Heading || line.spans.iter().all(|s| s.2);
+        let spans: Vec<(String, Color)> = line.spans.iter().map(|(s, c, _)| (s.clone(), *c)).collect();
+        let pics: Vec<(Option<(f32, f32)>, usize)> = line.inline.iter().zip(imgs).map(|((_, _, at), i)| (i.as_ref().map(|i| inline_size(i, size)), *at)).collect();
+        Some(flow(&spans, &pics, w, size, bold))
+    };
     let measure = |text_w: f32| -> Vec<(f32, Option<SpriteImage>, f32)> {
         t.doc
             .lines
             .iter()
             .zip(&pics)
-            .map(|(line, img)| {
+            .enumerate()
+            .map(|(k, (line, img))| {
                 let (iw, ih) = match img {
                     Some(i) => {
                         let s = icon_scale(line, i, text_w);
@@ -684,7 +799,11 @@ pub fn draw_at<H: Clone + PartialEq>(l: &mut Layout<H>, t: &mut Tell, hover: Opt
                 };
                 let has_text = line.spans.iter().any(|s| !s.0.trim().is_empty());
                 let indent = if has_text && iw > 0.0 { iw + 6.0 } else { 0.0 };
-                (line_height(line, text_w - indent, ih + 2.0), img.clone(), indent)
+                let h = match line_flow(line, &inline_pics[k], text_w - indent) {
+                    Some(f) => f.height.max(ih + 2.0),
+                    None => line_height(line, text_w - indent, ih + 2.0),
+                };
+                (h, img.clone(), indent)
             })
             .collect()
     };
@@ -698,7 +817,8 @@ pub fn draw_at<H: Clone + PartialEq>(l: &mut Layout<H>, t: &mut Tell, hover: Opt
         .map(|(line, (_, img, indent))| {
             let size = if line.kind == LineKind::Heading { 15.0 } else { BODY };
             let quote = if line.kind == LineKind::Quote { 28.0 } else { 0.0 };
-            let chars: f32 = gdi_size(line, None).map_or_else(|| line.spans.iter().map(|s| text_width(&s.0, size, s.2)).sum(), |(w, _)| w - quote);
+            let chars: f32 = gdi_size(line, None).map_or_else(|| line.spans.iter().map(|s| text_width(&s.0, size, s.2)).sum(), |(w, _)| w - quote)
+                + line.inline.iter().filter_map(|(ty, fr, _)| icon_image(l.sprites, l.images, ty, fr)).map(|i| inline_size(&i, size).0 + 2.0).sum::<f32>();
             let pic = img.map_or(0.0, |i| i.w as f32 * icon_scale(line, &i, 10_000.0));
             if chars > 0.0 { indent + chars + quote } else { pic }
         })
@@ -805,13 +925,25 @@ pub fn draw_at<H: Clone + PartialEq>(l: &mut Layout<H>, t: &mut Tell, hover: Opt
             let spans: Vec<(String, Color)> =
                 line.spans.iter().map(|(s, c, _)| (s.clone(), if quote && *c == markup::TEXT { GOLD } else { *c })).collect();
             let bold = line.kind == LineKind::Heading || line.spans.iter().all(|s| s.2);
-            let inline = line.inline.as_ref().and_then(|(ty, fr, at)| Some((icon_image(l.sprites, l.images, ty, fr)?, *at)));
-            match inline {
-                Some((img, at)) => {
-                    let (head, tail) = split_spans(&spans, at);
-                    let s = ((size + 4.0) / img.h as f32).min(1.0);
-                    let icon = (img.handle.clone(), img.w as f32 * s, img.h as f32 * s);
-                    l.els.push(El::Inline { head, icon, tail, x: tx, y: ly, w: tw, h: *h, size, bold });
+            let imgs: Vec<Option<SpriteImage>> = line.inline.iter().map(|(ty, fr, _)| icon_image(l.sprites, l.images, ty, fr)).collect();
+            match line_flow(line, &imgs, tw) {
+                Some(f) => {
+                    for (px, row, piece) in f.pieces {
+                        let (top, rh) = f.rows[row];
+                        match piece {
+                            FlowPiece::Text(spans) => {
+                                let text: String = spans.iter().map(|s| s.0.as_str()).collect();
+                                let pw = span_width(text.trim_end(), size, bold) + 4.0;
+                                l.els.push(El::Text { spans, x: tx + px, y: ly + top, w: pw, h: rh, size, bold, align: Align::Left, icon: None, shadow: crate::gump::SHADOW, face: crate::gump::Face::Sans });
+                            }
+                            FlowPiece::Pic(i) => {
+                                if let Some(img) = &imgs[i] {
+                                    let (iw, ih) = inline_size(img, size);
+                                    l.image(img, tx + px, ly + top + ((rh - ih) / 2.0).floor(), iw, ih, 1.0);
+                                }
+                            }
+                        }
+                    }
                 }
                 None => l.els.push(El::Text { spans, x: tx, y: ly, w: tw, h: *h, size, bold, align: Align::Left, icon: None, shadow: crate::gump::SHADOW, face: crate::gump::Face::Sans }),
             }

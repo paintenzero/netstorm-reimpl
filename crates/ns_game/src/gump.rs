@@ -689,6 +689,13 @@ pub(crate) fn text_width(s: &str, size: f32, bold: bool) -> f32 {
     s.chars().count() as f32 * size * if bold { 0.56 } else { 0.5 }
 }
 
+/// Width of bold sans text at `size` as it will be drawn: measured with
+/// GDI where it is at hand, else estimated.
+fn drawn_width(s: &str, size: f32) -> f32 {
+    let style = crate::gdifont::Style::from_em(Face::Sans, size, true);
+    crate::gdifont::measure(&[(s.to_string(), [255; 4])], &style, None).map_or_else(|| text_width(s, size, true), |(w, _)| w as f32 + 2.0)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn gumps(
     mut commands: Commands,
@@ -1501,9 +1508,29 @@ fn menu_action(
             gumps.info = None;
             tell::open(gumps, game, sprites, Page::Help(format!("{name}Type")));
         }
+        // A Temple or Workshop asks first (`SalvageVortex`, `SalvageInf`),
+        // and a mission with `denySalvage` (the first three tutorials)
+        // keeps them (`DENYSALVAGE`); anything else goes at once.
         MenuAction::Salvage(e) => {
-            game.issue(CommandKind::Sell { entity: e });
             gumps.info = None;
+            let r = game.world.entities.get(&e).and_then(|u| game.world.rules.get(&u.type_name));
+            let warn = r.and_then(|r| {
+                if r.temple {
+                    Some("SalvageVortex")
+                } else if r.workshop || r.outpost {
+                    Some("SalvageInf")
+                } else {
+                    None
+                }
+            });
+            match warn {
+                None => game.issue(CommandKind::Sell { entity: e }),
+                Some(section) => {
+                    let deny = game.mission.as_ref().and_then(|m| sprites.data.mission(m, "english")).and_then(|m| m.int("denySalvage")).unwrap_or(0) != 0;
+                    let page = if deny { Page::Tell("DENYSALVAGE".into(), Vec::new()) } else { Page::Tell(section.into(), vec![format!("global.salvageSid={e}")]) };
+                    tell::open(gumps, game, sprites, page);
+                }
+            }
         }
         MenuAction::DropCrystal(e) => {
             game.issue(CommandKind::Drop { entity: e });
@@ -2332,8 +2359,11 @@ fn info_gump(l: &mut Layout, game: &Game, info: &Info, at: Vec2, hover: Option<&
                     actions.push((format!("Upgrade costs {cost}"), MenuAction::Upgrade(*id), true, None));
                 }
             }
-            // The Priest raises Altars, Workshops of an alignment he has
-            // Knowledge of, and Temples ("Build Altar").
+            // The Priest raises Altars, Temples, and Workshops of an
+            // alignment he has Knowledge of ("Build Altar"); as `World::raise`
+            // checks, a Temple needs no Knowledge, only the mission's leave
+            // (Tutorial 2 allows `windVortex` to a player knowing only
+            // `sunArcher`).
             if mine && free && r.is_some_and(|r| r.kind == Kind::Priest) {
                 let me = w.player(game.me);
                 let known = |n: &str| me.is_some_and(|p| p.tech.is_empty() || p.tech.iter().any(|t| t.eq_ignore_ascii_case(n)));
@@ -2344,6 +2374,7 @@ fn info_gump(l: &mut Layout, game: &Game, info: &Info, at: Vec2, hover: Option<&
                     .filter(|t| t.priest_built() && !w.is_excluded(&t.name) && w.is_allowed(game.me, &t.name))
                     .filter(|t| {
                         t.kind == Kind::Altar
+                            || t.temple
                             || known(&t.name)
                             || t.workshop && w.knows_alignment(game.me, ns_sim::rules::theme_letter(t.theme))
                             || t.outpost && w.multiplayer
@@ -2362,7 +2393,7 @@ fn info_gump(l: &mut Layout, game: &Game, info: &Info, at: Vec2, hover: Option<&
             if mine && (temple || r.is_some_and(|r| r.kind == Kind::Altar)) {
                 actions.push(("View Learned Knowledge".into(), MenuAction::Knowledge, false, None));
             }
-            if mine && r.is_some_and(|r| r.buildable()) {
+            if mine && r.is_some_and(|r| r.salvageable()) {
                 let gain = w.salvage_value(*id);
                 actions.push((format!("Salvage gains {gain}"), MenuAction::Salvage(*id), true, None));
             }
@@ -2404,7 +2435,13 @@ fn info_gump(l: &mut Layout, game: &Game, info: &Info, at: Vec2, hover: Option<&
             (format!("Player {}", p.name), lines, actions)
         }
     };
-    let pw = 206.0f32.max(text_width(&title, 18.0, true) + 30.0);
+    // Wide enough for the title, every line and every action (and its
+    // crystal) on one row: "Produce Sun Disc Thrower (300)" must not wrap
+    // into the action below it.
+    let icon_w = l.gump("A03").map_or(0.0, |c| c.w as f32 + 2.0);
+    let lines_w = lines.iter().map(|(a, b)| drawn_width(&format!("{a}{b}"), 13.0) + 28.0);
+    let actions_w = actions.iter().map(|(a, _, coin, _)| drawn_width(a, 13.0) + if *coin { icon_w } else { 0.0 } + 48.0);
+    let pw = lines_w.chain(actions_w).fold(206.0f32.max(drawn_width(&title, 18.0) + 30.0), f32::max).ceil();
     let ph = 40.0 + lines.len() as f32 * 16.0 + 10.0 + actions.len() as f32 * 17.0 + 18.0;
     let x = at.x.min(sw - pw - 4.0).max(BAR_W + 4.0);
     let y = at.y.min(sh - ph - 4.0).max(MENU_H + 2.0);

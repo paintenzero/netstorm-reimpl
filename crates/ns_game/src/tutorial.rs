@@ -865,7 +865,7 @@ mod tests {
         let own: Vec<(i32, i32)> = (0..w.height).flat_map(|y| (0..w.width).map(move |x| (x, y))).filter(|&(x, y)| w.cell_owner(x, y) == Some(me) && w.linked_home(me, x, y)).collect();
         let d2 = |(x, y): (i32, i32)| (x - target.0).pow(2) + (y - target.1).pow(2);
         let sky = |x: i32, y: i32| w.cell(x, y).is_some_and(|c| c.ground == Ground::Sky);
-        let mut edge: Vec<(i32, i32)> = own.iter().copied().filter(|&(x, y)| w.cell(x, y).is_some_and(|c| c.occupant.is_none()) && (sky(x + 1, y) || sky(x - 1, y) || sky(x, y + 1) || sky(x, y - 1))).collect();
+        let mut edge: Vec<(i32, i32)> = own.iter().copied().filter(|&(x, y)| w.cell(x, y).is_some_and(|c| c.occupant.is_none() && !c.farm) && (sky(x + 1, y) || sky(x - 1, y) || sky(x, y + 1) || sky(x, y - 1))).collect();
         edge.sort_by_key(|&c| (d2(c), c));
         edge.truncate(12);
         let mut best: Option<(i32, ns_sim::CommandKind)> = None;
@@ -1120,6 +1120,16 @@ mod tests {
             if tick % TICK_HZ != 0 {
                 let cmds = std::mem::take(&mut game.outbox);
                 game.step(&cmds);
+                // Nothing on the board a walker would run into unseen.
+                let bad = game.world.stale_cells();
+                if !bad.is_empty() {
+                    for &(x, y, id, why) in bad.iter().take(4) {
+                        let e = game.world.entities.get(&id).map(|e| format!("{} at ({}, {}) job {:?} held {:?} rider {:?} path {:?}", e.type_name, e.x, e.y, e.job, e.held_by, e.rider, e.path.iter().rev().take(3).collect::<Vec<_>>()));
+                        let c = game.world.cell(x, y).map(|c| (c.occupant, c.walker));
+                        eprintln!("STALE tut {n} tick {}: ({x}, {y}) {why}: {id} {e:?} cell {c:?}", game.world.tick);
+                    }
+                    panic!("stale cells");
+                }
                 continue;
             }
             let w = &game.world;

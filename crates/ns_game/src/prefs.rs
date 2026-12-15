@@ -86,13 +86,11 @@ fn path() -> Option<PathBuf> {
     file("options.ini")
 }
 
-/// A file of this program's own settings folder.
+/// A file of the game's own folder, beside the executable: the game keeps
+/// its options and progress with itself, not in the user's profile.
 pub(crate) fn file(name: &str) -> Option<PathBuf> {
-    let base = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from))
-        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))?;
-    Some(base.join("NetStorm Engine").join(name))
+    let exe = std::env::current_exe().ok()?;
+    Some(exe.parent()?.join(name))
 }
 
 impl Prefs {

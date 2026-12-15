@@ -25,9 +25,33 @@ pub enum Tool {
     Raise(String),
 }
 
-/// The local player's walker on or just below a cell (its figure stands
-/// up out of its cell).
-pub fn walker_at(game: &Game, x: i32, y: i32) -> Option<ns_sim::world::EntityId> {
+/// A balloon (Aerial Transport) whose picture is under the board pixel
+/// `at` (Bevy world coordinates), of `owner` if given. A balloon stands on
+/// no cell, and its picture hangs well up and left of the corner of its
+/// footprint, so it is found by what is drawn; the frontmost wins.
+fn balloon_at(game: &Game, sprites: &Sprites, at: Option<Vec2>, owner: Option<ns_sim::PlayerId>) -> Option<ns_sim::world::EntityId> {
+    let w = &game.world;
+    let p = at.map(|a| Vec2::new(a.x, -a.y))?;
+    w.entities
+        .values()
+        .filter(|e| e.held_by.is_none() && owner.is_none_or(|o| e.owner == Some(o)) && w.rules.get(&e.type_name).is_some_and(|r| r.flies && r.walker))
+        .filter(|e| {
+            let Some((x0, y0, fw, fh)) = sprites.type_frames(&e.type_name).and_then(|t| sprites.frame_rect(&e.type_name, t.default)) else { return false };
+            let a = crate::view::unit_anchor(sprites, e);
+            let (l, t) = (a.x + x0 as f32, a.y + y0 as f32);
+            (l..l + fw as f32).contains(&p.x) && (t..t + fh as f32).contains(&p.y)
+        })
+        .max_by_key(|e| (e.y + e.foot_y, e.id))
+        .map(|e| e.id)
+}
+
+/// The local player's mover under the cursor: a balloon by its picture,
+/// else a walker on or just below a cell (its figure stands up out of its
+/// cell).
+pub fn walker_at(game: &Game, sprites: &Sprites, at: Option<Vec2>, x: i32, y: i32) -> Option<ns_sim::world::EntityId> {
+    if let Some(id) = balloon_at(game, sprites, at, Some(game.me)) {
+        return Some(id);
+    }
     let w = &game.world;
     [(x, y), (x, y + 1)].iter().find_map(|&(cx, cy)| {
         w.entities
@@ -238,13 +262,15 @@ pub fn input(
             }
             Tool::Drop(_) | Tool::Sell | Tool::Move(_) | Tool::Raise(_) => ui.tool = Tool::None,
             Tool::None => {
-                // A balloon stands on no cell: anything there, or just
-                // below (a figure stands up out of its cell).
+                // A balloon stands on no cell and floats over all: its
+                // picture first; then anything there, or just below (a
+                // figure stands up out of its cell).
                 let w = &game.world;
                 let standing = || {
                     [(x, y), (x, y + 1)].iter().find_map(|&(cx, cy)| w.entities.values().find(|e| (e.x, e.y) == (cx, cy) && e.held_by.is_none() && w.rules.get(&e.type_name).is_some_and(|r| r.walker)).map(|e| e.id))
                 };
-                if let Some(id) = w.cell(x, y).and_then(|c| c.walker.or(c.occupant)).or_else(standing) {
+                let balloon = balloon_at(&game, &sprites, ui.hover_at, None);
+                if let Some(id) = balloon.or_else(|| w.cell(x, y).and_then(|c| c.walker.or(c.occupant))).or_else(standing) {
                     let at = gumps.cursor.unwrap_or_default() + Vec2::new(12.0, 0.0);
                     gumps.open_info(crate::gump::Info::Unit(id), at);
                     game.ui_sounds.push("opengump.wav".into());
@@ -286,7 +312,13 @@ pub fn input(
                 }
             }
             Tool::Move(id) => {
-                match walker_at(&game, x, y) {
+                // The Priest sent to his Altar goes, whoever stands on it.
+                let w = &game.world;
+                // So does a walker bringing a captive to it.
+                let priest = w.entities.get(&id).is_some_and(|e| e.rider.is_some() || w.rules.get(&e.type_name).is_some_and(|r| r.kind == ns_sim::Kind::Priest));
+                let altar = w.entity_at(x, y).and_then(|a| w.entities.get(&a)).is_some_and(|a| a.owner == Some(game.me) && w.rules.get(&a.type_name).is_some_and(|r| r.kind == ns_sim::Kind::Altar));
+                let other = if priest && altar { None } else { walker_at(&game, &sprites, ui.hover_at, x, y) };
+                match other {
                     // Another of one's walkers: pick that one up instead.
                     Some(other) if other != id => {
                         ui.tool = Tool::Move(other);
@@ -303,7 +335,7 @@ pub fn input(
                 }
             }
             Tool::None => {
-                if let Some(id) = walker_at(&game, x, y) {
+                if let Some(id) = walker_at(&game, &sprites, ui.hover_at, x, y) {
                     ui.tool = Tool::Move(id);
                     let sound = unit_sound(&game, &sprites, id, "pickupSound");
                     game.ui_sounds.extend(sound);

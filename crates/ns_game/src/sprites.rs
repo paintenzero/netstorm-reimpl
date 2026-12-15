@@ -480,6 +480,13 @@ impl Sprites {
         self.data.shapes.banks[bank].frames.get(line).map(|f| f.point)
     }
 
+    /// Frame line `line`'s box about its hotspot: left, top, width, height.
+    pub fn frame_rect(&self, type_name: &str, line: usize) -> Option<(i32, i32, u32, u32)> {
+        let bank = self.data.unit(type_name)?.bank?;
+        let f = self.data.shapes.banks[bank].frames.get(line)?;
+        Some((f.x0, f.y0, f.width, f.height))
+    }
+
     pub fn type_frames(&self, type_name: &str) -> Option<&TypeFrames> {
         self.frames.get(&type_name.to_ascii_lowercase())
     }

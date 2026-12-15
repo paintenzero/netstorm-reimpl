@@ -185,9 +185,29 @@ pub struct Entity {
     /// Where a Disc Thrower's disc came to rest after its last throw, in
     /// thousandths of a degree plus one (0: never thrown, at rest at 270).
     pub spin: i64,
+    /// A gun's last fire animation, for drawing it (see [`FireAnim`]).
+    pub fire_anim: Option<FireAnim>,
     /// An Aerial Attacker's place between cells, its centre in
     /// 1/[`AIR`] position units: it flies straight, not cell by cell.
     pub air: Option<(i64, i64)>,
+}
+
+/// A gun's fire animation as it began ([`World::weapons`]): enough for
+/// the board to step its frames as the original's animation process
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FireAnim {
+    /// The tick it began.
+    pub start: u64,
+    /// Where it began: the Disc Thrower's disc angle (see [`disc_pose`]),
+    /// the Crossbow's orientation (0..20, see [`CROSSBOW_ANGLES`]), the
+    /// Sun Cannon's lane (0 north, clockwise; see [`SUN_CANNON_TURN`]).
+    pub from: i64,
+    /// Ticks spent turning to the target first.
+    pub turn: i64,
+    /// The way to the target.
+    pub dx: i64,
+    pub dy: i64,
 }
 
 /// Ticks a cast takes, the caster standing still: `requestDrop` marks the transport casting and drops a bomb that goes off
@@ -469,6 +489,14 @@ impl Entity {
     /// Walking between two cells.
     pub fn moving(&self) -> bool {
         !self.path.is_empty()
+    }
+    /// Drops the rest of the way but the step under way (the path runs
+    /// from the destination, first, to the next cell, last), so a new
+    /// errand starts from the next cell; not yet stepping, from here.
+    pub fn finish_step(&mut self) {
+        let next = if self.progress > 0 { self.path.pop() } else { None };
+        self.path.clear();
+        self.path.extend(next);
     }
     /// The sub-cell offset of a walker on its way to the next cell, in
     /// position units.
@@ -1695,6 +1723,7 @@ impl World {
             shot_at: None,
             windup: 0,
             spin: 0,
+            fire_anim: None,
             air: None,
         };
         if r.flies {
@@ -1707,6 +1736,12 @@ impl World {
                 let laid = if make_platform { self.take_record() } else { 0 };
                 let c = self.cell_mut(cx, cy);
                 c.occupant = Some(id);
+                // A player's building goes over an edge farm's patch and
+                // takes it: no unwalkable farm is left under it for when
+                // it falls.
+                if owner.is_some() && !r.walker {
+                    c.farm = false;
+                }
                 if make_platform {
                     c.ground = Ground::Platform(owner.unwrap());
                     c.laid = laid;
@@ -1831,6 +1866,9 @@ impl World {
                 match c.ground {
                     Ground::Sky if r.creates_island => {}
                     Ground::Sky => return Err("needs solid ground".into()),
+                    // Nothing stands on a bridge: units go "off of the ends
+                    // of bridges or on an island" (`tutorial3.english`).
+                    Ground::Bridge(_) => return Err("can't build on a bridge".into()),
                     _ => {
                         if !self.ground_for(player, cx, cy) {
                             return Err("not your territory".into());
@@ -1854,17 +1892,19 @@ impl World {
         Ok(())
     }
 
-    /// Whether a footprint at (x, y) rests on `player`'s island or
-    /// platform, or hangs off the end of one of his bridges: a bridge cell
-    /// with at most one other piece of ground beside it, the footprint
-    /// carrying the bridge straight on ("you may not build off the side
-    /// of a bridge", tutorial 3).
+    /// Whether a footprint at (x, y) rests on `player`'s island, or hangs
+    /// off the end of one of his bridges: a bridge cell with at most one
+    /// other piece of ground beside it, the footprint carrying the bridge
+    /// straight on ("weapons off of the ends of bridges or on an island;
+    /// you may not build off the side of a bridge", tutorial 3). The
+    /// ground another weapon made under itself over open sky holds
+    /// nothing: it is no bridge end.
     fn held_by_land(&self, player: PlayerId, r: &UnitRules, x: i32, y: i32) -> bool {
         let inside = |cx: i32, cy: i32| cx >= x && cx < x + r.foot_x && cy >= y && cy < y + r.foot_y;
         let solid = |cx: i32, cy: i32| self.cell(cx, cy).is_some_and(|c| c.ground != Ground::Sky);
         for cy in y..y + r.foot_y {
             for cx in x..x + r.foot_x {
-                if matches!(self.cell(cx, cy).map(|c| c.ground), Some(Ground::Island(_) | Ground::Platform(_))) {
+                if matches!(self.cell(cx, cy).map(|c| c.ground), Some(Ground::Island(_))) {
                     return true;
                 }
                 for (dx, dy) in DIRS {
@@ -1873,12 +1913,14 @@ impl World {
                         continue;
                     }
                     match self.cell(bx, by).map(|c| c.ground) {
-                        Some(Ground::Island(_) | Ground::Platform(_)) => return true,
+                        Some(Ground::Island(_)) => return true,
                         Some(Ground::Bridge(_)) => {
+                            // What the tile joins by its letter: a bridge
+                            // laid alongside, not joined, leaves it an end.
                             let others: Vec<(i32, i32)> = DIRS
                                 .iter()
                                 .map(|&(ex, ey)| (bx + ex, by + ey))
-                                .filter(|&(ex, ey)| !inside(ex, ey) && solid(ex, ey))
+                                .filter(|&(ex, ey)| !inside(ex, ey) && solid(ex, ey) && self.step_joins((bx, by), (ex, ey)))
                                 .collect();
                             // An end: nothing else beside it, or only the
                             // bridge it continues, right behind it.
@@ -2033,7 +2075,10 @@ impl World {
             let around = [(-1, -1), (0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1)];
             if around.iter().any(|&(dx, dy)| {
                 let o = (cx + dx, cy + dy);
-                self.cell_owner(o.0, o.1) == Some(player) && self.connects((cx, cy), letter_mask(l), o) && self.linked_home(player, o.0, o.1)
+                // Not at an edge farm (`dropBlocking`), which takes its
+                // cell of the rim.
+                let farm = self.cell(o.0, o.1).is_some_and(|c| c.farm);
+                !farm && self.cell_owner(o.0, o.1) == Some(player) && self.connects((cx, cy), letter_mask(l), o) && self.linked_home(player, o.0, o.1)
             }) {
                 touches = true;
             }
@@ -2066,9 +2111,6 @@ impl World {
                         self.entities.get_mut(&id).unwrap().facing = facing & 6;
                     }
                     self.events.push(Event::Placed { id, type_name: r.name.clone(), player: pl });
-                    if r.kind == Kind::Blocker {
-                        self.new_blocker(id);
-                    }
                 }
                 Err(reason) => self.events.push(Event::Rejected { player: pl, reason }),
             },
@@ -2127,7 +2169,7 @@ impl World {
                 let ok = self.entities.get(entity).is_some_and(|e| e.owner == Some(pl));
                 if ok {
                     let e = self.entities.get(entity).unwrap().clone();
-                    if self.rules.get(&e.type_name).is_some_and(|r| r.buildable()) {
+                    if self.rules.get(&e.type_name).is_some_and(|r| r.salvageable()) {
                         let refund = self.salvage_value(*entity);
                         self.player_mut(pl).unwrap().storm_power += refund;
                         self.wreck(*entity, None, true);
@@ -2193,8 +2235,14 @@ impl World {
                 if me.paralyzed_until > self.tick || (me.casting > 0 && !praying) {
                     return;
                 }
-                // A walker on a piece's ring before the piece.
-                let target = self.walker_at(x, y).filter(|&t| t != id).or_else(|| self.entity_at(x, y).filter(|&t| t != id));
+                // A walker on a piece's ring before the piece; but one's
+                // own Altar, for a captive's carrier or the Priest, is the
+                // Altar whoever stands on it.
+                let own_altar = self.entity_at(x, y).filter(|&t| self.entities.get(&t).is_some_and(|a| a.owner == Some(pl)) && self.rules_of(t).is_some_and(|r| r.kind == Kind::Altar));
+                let target = own_altar
+                    .filter(|_| carrying || priest)
+                    .or_else(|| self.walker_at(x, y).filter(|&t| t != id))
+                    .or_else(|| self.entity_at(x, y).filter(|&t| t != id));
                 let kind = target.and_then(|t| self.entities.get(&t)).and_then(|t| self.rules.get(&t.type_name));
                 let cargo = self.entities[&id].cargo > 0;
                 let mine = |t: EntityId| self.entities[&t].owner == Some(pl);
@@ -2216,6 +2264,13 @@ impl World {
                     (Some(t), Some(r)) if priest && mine(t) && r.kind == Kind::Altar => Job::Attend(t),
                     (Some(t), Some(r)) if priest && mine(t) && r.priest_built() && !self.entities[&t].complete() => Job::Construct(t),
                     _ if self.walkable(x, y, id) => Job::Go(x, y),
+                    // Island ground a walker cannot stand on (an edge
+                    // farm's patch, which inland looks like any grass, or
+                    // a building): the nearest cell it can, within three.
+                    _ if self.cell(x, y).is_some_and(|c| c.ground != Ground::Sky) && self.nearest_walkable(x, y, id).is_some() => {
+                        let (nx, ny) = self.nearest_walkable(x, y, id).unwrap();
+                        Job::Go(nx, ny)
+                    }
                     _ => {
                         self.events.push(Event::Rejected { player: pl, reason: "Can't go there".into() });
                         return;
@@ -2228,7 +2283,7 @@ impl World {
                     e.casting = 0;
                 }
                 // Finish the step under way, then follow the new errand.
-                e.path.truncate(1);
+                e.finish_step();
             }
             CommandKind::Cast { entity } => {
                 let id = *entity;
@@ -2502,6 +2557,11 @@ impl World {
             if let Some(e) = self.entities.get_mut(&id).filter(|_| first > 0) {
                 e.cooldown = first;
             }
+            // A tower draws fire once it stands finished, not while it
+            // goes up.
+            if rules.get(&type_name).is_some_and(|r| r.kind == Kind::Blocker) {
+                self.new_blocker(id);
+            }
             self.events.push(Event::Built { id, type_name });
         }
     }
@@ -2650,6 +2710,7 @@ impl World {
             }
             // A Sun Cannon turning to another lane first raises, turns
             // and lowers ([`SUN_CANNON_TURN`]).
+            let lane = i64::from(e.facing / 2 % 4);
             let mut turn = if r.name.eq_ignore_ascii_case("sunCannon") && e.facing / 2 != facing / 2 {
                 SUN_CANNON_TURN[(e.facing / 2 % 4) as usize][(facing / 2 % 4) as usize] * TICK_HZ / 5
             } else {
@@ -2658,8 +2719,9 @@ impl World {
             // A Crossbow swings through its orientations to the target,
             // starting from the way it was built to face
             // ([`crossbow_orientation`]); `spin` keeps where it points.
+            let mut from = if crossbow { 0 } else if r.name.eq_ignore_ascii_case("sunArcher") { rest } else { lane };
             if crossbow && e.windup == 0 {
-                let from = if e.spin > 0 { e.spin - 1 } else { crossbow_orientation(i64::from(e.facing / 2 % 4) * 90_000) };
+                from = if e.spin > 0 { e.spin - 1 } else { crossbow_orientation(lane * 90_000) };
                 let to = crossbow_orientation(compass(tx - cx, ty - cy));
                 let steps = (from - to).abs();
                 turn = steps.min(20 - steps) * CROSSBOW_TURN;
@@ -2669,6 +2731,7 @@ impl World {
             // Its fire animation runs until it lets go...
             if e.windup == 0 {
                 e.windup = turn + launch + 1;
+                e.fire_anim = Some(FireAnim { start: tick, from, turn, dx: tx - cx, dy: ty - cy });
             }
             e.windup -= 1;
             if e.windup > 0 {
@@ -2788,7 +2851,7 @@ impl World {
     /// already points its way. Their shot clock starts again
     /// (`changeTargetSid`).
     pub fn new_blocker(&mut self, b: EntityId) {
-        let Some(be) = self.entities.get(&b) else { return };
+        let Some(be) = self.entities.get(&b).filter(|e| e.complete()) else { return };
         let Some(bo) = be.owner else { return };
         let (bx, by) = be.center();
         let max_archer = self.rules.max_archer_range();
@@ -2836,8 +2899,8 @@ impl World {
         }
     }
 
-    /// A tower in a gun's line of fire takes the shot (lanes and
-    /// anti-air guns aside).
+    /// A finished tower in a gun's line of fire takes the shot (lanes
+    /// and anti-air guns aside); one still going up does not.
     fn tower_in_line(&self, id: EntityId, (target, tx, ty): (Target, i64, i64), facing: u8) -> (Target, i64, i64, u8) {
         let Some((e, r)) = self.entities.get(&id).and_then(|e| Some((e, self.rules.get(&e.type_name)?))) else { return (target, tx, ty, facing) };
         let (Some(owner), (cx, cy)) = (e.owner, e.center()) else { return (target, tx, ty, facing) };
@@ -2848,7 +2911,7 @@ impl World {
         let tower = self
             .entities
             .values()
-            .filter(|b| b.id != t && b.id != id && b.owner.is_some_and(|o| self.is_enemy(owner, o)) && b.held_by.is_none() && b.hidden_until <= self.tick)
+            .filter(|b| b.id != t && b.id != id && b.complete() && b.owner.is_some_and(|o| self.is_enemy(owner, o)) && b.held_by.is_none() && b.hidden_until <= self.tick)
             .filter(|b| self.rules.get(&b.type_name).is_some_and(|br| br.kind == Kind::Blocker))
             .filter(|b| crosses(b.rect(), (cx, cy), (tx, ty)))
             .map(|b| {
@@ -3375,6 +3438,55 @@ impl World {
                 }
             }
         }
+    }
+
+    /// The cell nearest (x, y), at most three away, that walker `me` may
+    /// stand on: ring by ring, then by distance, row, column.
+    fn nearest_walkable(&self, x: i32, y: i32, me: EntityId) -> Option<(i32, i32)> {
+        (1..=3).find_map(|d| {
+            (y - d..=y + d)
+                .flat_map(|cy| (x - d..=x + d).map(move |cx| (cx, cy)))
+                .filter(|&(cx, cy)| (cx - x).abs() == d || (cy - y).abs() == d)
+                .filter(|&(cx, cy)| self.walkable(cx, cy, me))
+                .min_by_key(|&(cx, cy)| ((cx - x).pow(2) + (cy - y).pow(2), cy, cx))
+        })
+    }
+
+    /// Cells that name a unit not there (gone, or walked on): what a
+    /// walker would run into without seeing anything. Empty when the
+    /// board is in order.
+    pub fn stale_cells(&self) -> Vec<(i32, i32, EntityId, &'static str)> {
+        let mut out = Vec::new();
+        for y in 0..self.height as i32 {
+            for x in 0..self.width as i32 {
+                let Some(c) = self.cell(x, y) else { continue };
+                let here = |e: &Entity| (e.x, e.y) == (x, y) || e.path.last() == Some(&(x, y));
+                if let Some(o) = c.occupant {
+                    match self.entities.get(&o) {
+                        None => out.push((x, y, o, "occupant gone")),
+                        Some(e) if self.is_walker(o) && !self.flies(o) => {
+                            if !here(e) && e.held_by.is_none() {
+                                out.push((x, y, o, "walker occupant elsewhere"));
+                            }
+                        }
+                        Some(e) => {
+                            let inside = x >= e.x && x < e.x + e.foot_x && y >= e.y && y < e.y + e.foot_y;
+                            if !inside {
+                                out.push((x, y, o, "building occupant elsewhere"));
+                            }
+                        }
+                    }
+                }
+                if let Some(o) = c.walker {
+                    match self.entities.get(&o) {
+                        None => out.push((x, y, o, "walker gone")),
+                        Some(e) if !here(e) && e.held_by.is_none() => out.push((x, y, o, "walker elsewhere")),
+                        _ => {}
+                    }
+                }
+            }
+        }
+        out
     }
 
     pub fn remove_entity(&mut self, id: EntityId) {
@@ -4071,7 +4183,11 @@ impl World {
                 // ... and free: wait a moment for whoever is in it, then
                 // go round; with no way round (a narrow bridge), squeeze
                 // past (`blocked` < 0).
-                if !self.free_for(nx, ny, id) && e.blocked >= 0 {
+                // A captive's carrier steps onto the Altar's platform,
+                // and the Priest onto his rune's place, whoever stands
+                // there.
+                let platform = matches!(e.job, Job::Imprison(_) | Job::Attend(_)) && e.path.first() == Some(&(nx, ny));
+                if !self.free_for(nx, ny, id) && e.blocked >= 0 && !platform {
                     let goal = e.path.first().copied().unwrap();
                     // Somebody stands on the very cell it was sent to:
                     // near enough.
@@ -4339,9 +4455,14 @@ impl World {
                     t.x = x;
                     t.y = y;
                     self.end_rite(a);
+                    // The port's: the carrier walks back out up the way in,
+                    // to the cell above the Altar's top edge, leaving the
+                    // captive alone on the platform (and the Altar to
+                    // be clicked).
+                    let out = self.entities.get(&a).map(|a| (x, a.y - 1)).filter(|&(ox, oy)| self.walkable(ox, oy, id));
                     let e = self.entities.get_mut(&id).unwrap();
                     e.rider = None;
-                    e.job = Job::Idle;
+                    e.job = out.map_or(Job::Idle, |(ox, oy)| Job::Go(ox, oy));
                     e.wait = DWELL;
                     self.events.push(Event::Chained { priest: p, altar: a });
                     return;
@@ -4389,7 +4510,10 @@ impl World {
         }
         // Beside a building, any free cell does; a cell asked for is
         // walked to even while someone else stands there.
-        let exact = matches!(job, Job::Go(..));
+        // So are an Altar's platform, for a captive brought in, and the
+        // Priest's place for the next rune.
+        let chanting = matches!(job, Job::Attend(t) if self.chant_cell(t).is_some());
+        let exact = matches!(job, Job::Go(..) | Job::Imprison(_)) || chanting;
         let free = |cx: i32, cy: i32| exact || r.flies || self.walker_at(cx, cy).is_none_or(|o| o == id);
         // A carrier makes for its cell; should someone stand there or it
         // be out of reach, any free cell beside does (the original's
@@ -4400,6 +4524,12 @@ impl World {
             .or_else(|| self.find_path(id, x, y, &|cx, cy| goal(cx, cy) && free(cx, cy)));
         match way {
             Some(path) => self.entities.get_mut(&id).unwrap().path = path,
+            // A Priest with no way to his rune's place says so and stops,
+            // rather than stand there looking again and again.
+            None if chanting => {
+                self.entities.get_mut(&id).unwrap().job = Job::Idle;
+                self.events.push(Event::Rejected { player: owner, reason: "Your Priest can't reach his place at the Altar".into() });
+            }
             None => self.entities.get_mut(&id).unwrap().cooldown = TICK_HZ,
         }
     }
@@ -5078,7 +5208,7 @@ impl World {
         let e = self.entities.get_mut(&priest).unwrap();
         e.job = Job::Construct(id);
         e.cooldown = 0;
-        e.path.truncate(1);
+        e.finish_step();
         Ok(())
     }
     /// An emptied geyser becomes an `emptyGeyser` where it stood.
@@ -5418,6 +5548,35 @@ pub const DISC_REST: i64 = 270_000;
 /// degree: the ticks to the throw, the ticks after it, and where it
 /// stops.
 pub fn disc_spin(dx: i64, dy: i64, start: i64) -> (i64, i64, i64) {
+    disc_motion(dx, dy, start, |_, _, _| true)
+}
+
+/// The disc's angle (thousandths of a degree, counterclockwise from east)
+/// `ticks` into a throw toward `(dx, dy)` from `start`, and whether the
+/// arm is flung out: from the spring, half a turn short of the throw, to
+/// the throw (`GunAnim`'s turn step draws the outstretched frames,
+/// two steps on, while its flag is set). Before the throw begins and
+/// once the disc has come to rest, the arm is drawn curled where it is.
+pub fn disc_pose(dx: i64, dy: i64, start: i64, ticks: i64) -> (i64, bool) {
+    let mut pose = None;
+    let (_, _, end) = disc_motion(dx, dy, start, |tick, th, flung| {
+        if tick >= ticks {
+            pose = Some((th, flung));
+            return false;
+        }
+        true
+    });
+    match pose {
+        Some(p) if ticks > 0 => p,
+        Some(_) => (start, false),
+        None => (end, false),
+    }
+}
+
+/// The throw of [`disc_spin`], tick by tick: `each(tick, angle, flung)`
+/// is told where the disc is after each tick, and stops the run by
+/// returning false.
+fn disc_motion(dx: i64, dy: i64, start: i64, mut each: impl FnMut(i64, i64, bool) -> bool) -> (i64, i64, i64) {
     const D: i64 = 1000;
     let rest = DISC_REST;
     // The bearing counterclockwise from east, the board's y pointing down.
@@ -5434,6 +5593,9 @@ pub fn disc_spin(dx: i64, dy: i64, start: i64) -> (i64, i64, i64) {
         }
         if launch.is_none() && th >= throw {
             launch = Some(tick);
+        }
+        if !each(tick, th.rem_euclid(360 * D), sprung && launch.is_none_or(|l| l == tick)) {
+            return (launch.unwrap_or(0), 0, rest);
         }
         if let Some(l) = launch {
             if (w <= 180 * D && (th.rem_euclid(360 * D) - rest).abs() < 30 * D) || th < 0 {

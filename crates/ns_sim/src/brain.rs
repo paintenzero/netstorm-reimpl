@@ -698,7 +698,7 @@ fn manage_priest(w: &World, l: &Look, b: &mut Brain) -> Option<Command> {
                 return Some(Command { player: l.me, kind: CommandKind::Raise { type_name: t.name.clone(), x, y } });
             }
             // No room for an Altar: the original salvages a Workshop for
-            // it, which the port's Sell does not take.
+            // it; this AI does not yet.
             return None;
         }
     }

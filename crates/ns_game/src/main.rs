@@ -332,7 +332,7 @@ fn main() {
             view::animate_effects,
             view::rays,
             view::animate_bolts,
-            (view::sync_fields, view::sync_runes, view::sync_dudes),
+            (view::sync_fields, view::sync_runes, view::sync_dudes, view::sync_arms),
             hud::ghost,
             hud::update_hud,
             autotest,

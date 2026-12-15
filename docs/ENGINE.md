@@ -401,8 +401,7 @@ the original fonts (Arial; Liberation Sans elsewhere).
     Music Volume (1–5), Edge Scroll in Fullscreen, Cursor Snap To Grid (with
     it off, the placement outline glides with the mouse), Auto-Demo and Tell
     Tips at Startup, then Pause and speed in local games. The options are
-    saved to `%APPDATA%/NetStorm Engine/options.ini` (`~/.config/...`
-    elsewhere).
+    saved to `options.ini` beside the executable.
   - Players: one entry per player, opening that player's menu.
   - About: General Help and Version.
 - **Info gumps.** Right-clicking a structure shows its name, owner, alignment,

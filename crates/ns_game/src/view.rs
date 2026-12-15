@@ -48,9 +48,77 @@ const Z_SKY: f32 = -100.0;
 const Z_ISLAND: f32 = -50.0;
 const Z_FRINGE: f32 = -60.0;
 const Z_BRIDGE: f32 = -40.0;
+/// `zoBRIDGE_CONNECTOR`, just above `zoBRIDGE`.
+const Z_CONNECTOR: f32 = -35.0;
 const Z_SHADOW: f32 = -30.0;
 const Z_UNITS: f32 = 0.0;
 const Z_AIR: f32 = 50.0;
+
+/// The band a unit is drawn in: over everything on the ground while it
+/// flies, or rides on something that does (a Priest carried off);
+/// otherwise among the buildings, by its row, so that a walker goes
+/// behind a Temple it walks up to.
+fn band_of(w: &ns_sim::World, e: &SimEntity) -> f32 {
+    let flies = |e: &SimEntity| w.rules.get(&e.type_name).is_some_and(|r| r.flies);
+    if flies(e) || e.held_by.and_then(|c| w.entities.get(&c)).is_some_and(flies) {
+        Z_AIR
+    } else {
+        Z_UNITS
+    }
+}
+
+/// When the Priest cannot reach his place at an Altar: a map of the
+/// cells round `me`'s Altars to `altar-debug.txt` (in the working
+/// folder), to see what is in his way. `A` Altar cell he may cross, `X`
+/// Altar cell he may not, `f` edge farm, `#` other building, `w` a
+/// walker, `.` ground, `=` bridge, space sky; `P` the Priest, `c` his
+/// chant place; capitals for cells he may stand on, `!` after a cell he
+/// may not.
+fn write_altar_debug(w: &ns_sim::World, me: ns_sim::PlayerId) {
+    use std::fmt::Write as _;
+    let priest = w.entities.values().find(|e| e.owner == Some(me) && w.rules.get(&e.type_name).is_some_and(|r| r.kind == Kind::Priest));
+    let mut out = String::new();
+    let _ = writeln!(out, "tick {} mission-independent dump", w.tick);
+    if let Some(p) = priest {
+        let _ = writeln!(out, "priest {} at ({}, {}) job {:?} moving {} stunned {} path {:?}", p.id, p.x, p.y, p.job, p.moving(), p.stunned, p.path);
+    }
+    for a in w.entities.values().filter(|a| a.owner == Some(me) && w.rules.get(&a.type_name).is_some_and(|r| r.kind == Kind::Altar)) {
+        let chant = w.chant_cell(a.id);
+        let _ = writeln!(out, "altar {} {} at ({}, {}) foot {}x{} runes {} stage {} chant {:?} platform {:?}", a.id, a.type_name, a.x, a.y, a.foot_x, a.foot_y, a.runes, a.stage, chant, w.platform(a.id));
+        for y in a.y - 4..a.y + a.foot_y + 4 {
+            let mut row = format!("{y:4} ");
+            for x in a.x - 4..a.x + a.foot_x + 4 {
+                let Some(c) = w.cell(x, y) else {
+                    row.push_str("  ");
+                    continue;
+                };
+                let ch = if priest.is_some_and(|p| (p.x, p.y) == (x, y)) {
+                    'P'
+                } else if chant == Some((x, y)) {
+                    'c'
+                } else if c.farm {
+                    'f'
+                } else if c.occupant == Some(a.id) {
+                    if priest.is_some_and(|p| w.walkable(x, y, p.id)) { 'A' } else { 'X' }
+                } else if c.walker.is_some() || c.occupant.is_some_and(|o| w.entities.get(&o).is_some_and(|e| w.rules.get(&e.type_name).is_some_and(|r| r.walker))) {
+                    'w'
+                } else if c.occupant.is_some() {
+                    '#'
+                } else {
+                    match c.ground {
+                        Ground::Sky => ' ',
+                        Ground::Bridge(_) => '=',
+                        _ => '.',
+                    }
+                };
+                row.push(ch);
+                row.push(if priest.is_some_and(|p| !w.walkable(x, y, p.id)) && ch != ' ' { '!' } else { ' ' });
+            }
+            let _ = writeln!(out, "{row}");
+        }
+    }
+    let _ = std::fs::write("altar-debug.txt", out);
+}
 
 /// Painter's depth inside a band from the anchor's screen row.
 fn depth(band: f32, anchor_y_px: f32) -> f32 {
@@ -117,6 +185,19 @@ fn hash_cell(x: i32, y: i32) -> u64 {
 fn pick<'a>(sprites: &'a Sprites, ty: &str, side: u8, orient: u8, x: i32, y: i32) -> Option<usize> {
     let tf = sprites.type_frames(ty)?;
     let v = tf.by_key.get(&(side, orient))?;
+    Some(v[(hash_cell(x, y) % v.len() as u64) as usize])
+}
+
+/// The `fringe.type` cliff hung under an island tile with the `fringe`
+/// flag. Its frames are keyed like the tile above them: `AB` and `AE`
+/// under the inner corners, otherwise the side letter with `A` (`EA` under
+/// a bottom edge, `HA` and `IA` under the outer corners). The `lit` and
+/// `unlit` frames are not part of the plain set.
+fn fringe_line(sprites: &Sprites, side: u8, orient: u8, x: i32, y: i32) -> Option<usize> {
+    let tf = sprites.type_frames("fringe")?;
+    let frames = &sprites.data.unit("fringe")?.def.frames;
+    let plain = |v: &Vec<usize>| -> Vec<usize> { v.iter().copied().filter(|&l| !frames[l].has_flag("lit") && !frames[l].has_flag("unlit")).collect() };
+    let v = tf.by_key.get(&(side, orient)).or_else(|| tf.by_key.get(&(side, b'A'))).map(plain).filter(|v| !v.is_empty())?;
     Some(v[(hash_cell(x, y) % v.len() as u64) as usize])
 }
 
@@ -228,6 +309,10 @@ pub fn sync_terrain(
     let land = |x: i32, y: i32| w.cell(x, y).is_some_and(|c| matches!(c.ground, Ground::Island(_)));
     let walk = |x: i32, y: i32| w.cell(x, y).is_some_and(|c| c.ground != Ground::Sky);
     let farms = edge_farms(w);
+    // The bridge's hot foot (`hotfootRatioY = 0.27`): 2 pixels up. It puts
+    // the top of the bridge's deck on the top of its cell, where the
+    // 14-row `bridgeConnector` ramps expect it.
+    let bridge_foot = hot_foot(&sprites, "bridge");
     for y in 0..w.height {
         for x in 0..w.width {
             let c = w.cell(x, y).unwrap();
@@ -256,14 +341,12 @@ pub fn sync_terrain(
                     if let Some(img) = farm.or_else(|| line.and_then(|l| sprites.get(&mut images, "isle", l, false))) {
                         spawn_at(&mut commands, &img, anchor, depth(Z_ISLAND, anchor.y), TerrainSprite);
                     }
-                    if fringe && !land(x, y + 1) {
-                        let n = sprites.type_frames("fringe").map(|t| t.lines).unwrap_or(0);
-                        if n > 0 {
-                            let l = (hash_cell(x, y) % 9) as usize;
-                            if let Some(img) = sprites.get(&mut images, "fringe", l.min(n - 1), false) {
-                                let a = Vec2::new(anchor.x, anchor.y + 43.0);
-                                spawn_at(&mut commands, &img, a, depth(Z_FRINGE, a.y), TerrainSprite);
-                            }
+                    // Inner corners hang theirs too, though ground lies
+                    // below them: it fills the step where the edge turns.
+                    if fringe {
+                        if let Some(img) = fringe_line(&sprites, side, orient, x, y).and_then(|l| sprites.get(&mut images, "fringe", l, false)) {
+                            let a = Vec2::new(anchor.x, anchor.y + 43.0);
+                            spawn_at(&mut commands, &img, a, depth(Z_FRINGE, a.y), TerrainSprite);
                         }
                     }
                 }
@@ -287,7 +370,21 @@ pub fn sync_terrain(
                         _ => 0,
                     };
                     if let Some(img) = line.and_then(|l| sprites.get_colored(&mut images, "bridge", l, owner)) {
-                        spawn_at(&mut commands, &img, anchor, depth(Z_BRIDGE, anchor.y), TerrainSprite);
+                        spawn_at(&mut commands, &img, anchor - bridge_foot, depth(Z_BRIDGE, anchor.y), TerrainSprite);
+                    }
+                    // Where the tile opens onto island ground, a
+                    // `bridgeConnector` ramp on that island cell joins
+                    // them over its rim: frames `A00`-`A03` for the island
+                    // north, east, south and west of the bridge.
+                    let open = ns_sim::bridge::letter_mask(side);
+                    for (i, (dx, dy)) in [(0, -1), (1, 0), (0, 1), (-1, 0)].into_iter().enumerate() {
+                        if open & (1 << i) == 0 || !land(x + dx, y + dy) {
+                            continue;
+                        }
+                        if let Some(img) = sprites.get_colored(&mut images, "bridgeConnector", i, owner) {
+                            let a = Vec2::new((x + dx) as f32 * CELL_W + 15.0, (y + dy) as f32 * CELL_H + 10.0);
+                            spawn_at(&mut commands, &img, a, depth(Z_CONNECTOR, a.y), TerrainSprite);
+                        }
                     }
                 }
             }
@@ -300,21 +397,30 @@ fn spawn_at(commands: &mut Commands, img: &SpriteImage, anchor: Vec2, z: f32, ma
     commands.spawn((Sprite::from_image(img.handle.clone()), Transform::from_xyz(c.x, c.y, z), marker)).id()
 }
 
+/// A type's hot foot in pixels: `RiftType` scales `hotFootRatioX`/`Y` by
+/// 16 and 11 and truncates (`int(ratio * scale)`, kept at type +0x1bc and
+/// +0x1c0); absent, it is 0.
+pub fn hot_foot(sprites: &Sprites, type_name: &str) -> Vec2 {
+    let def = sprites.data.unit(type_name).map(|u| &u.def);
+    let ratio = |k: &str| def.and_then(|d| d.float(k)).unwrap_or(0.0) as f32;
+    Vec2::new((ratio("hotFootRatioX") * CELL_W).trunc(), (ratio("hotFootRatioY") * CELL_H).trunc())
+}
+
 /// Anchor (hotspot) of a unit in board pixels.
 pub fn unit_anchor(sprites: &Sprites, e: &SimEntity) -> Vec2 {
-    let def = sprites.data.unit(&e.type_name).map(|u| &u.def);
-    let rx = def.and_then(|d| d.float("hotFootRatioX")).unwrap_or(1.0) as f32;
-    let ry = def.and_then(|d| d.float("hotFootRatioY")).unwrap_or(1.0) as f32;
-    // The ratios place the hot foot inside the object's own cell, the
-    // bottom-right one of its footprint, as fractions of a cell: the type
-    // files keep the pixel values they came from beside them
-    // (`//hotFootX = 1;` over `hotFootRatioX = 0.0625;`, a sixteenth).
-    // Without them the hot foot is that cell's far corner.
+    // An object stands on the far corner (bottom-right pixel) of the
+    // bottom-right cell of its footprint, and its frame's hotspot is drawn
+    // the hot foot up and left of that: the original subtracts the hot foot
+    // from the object's place (`GunProcess` firing point: place + frame
+    // point - hot foot). So a 3x3 Geyser's 40-wide spire (hotspot at its
+    // bottom-right, hot foot 0.22 = 3,2 px) stands centred on its islet, a
+    // Priest's feet (0.5, 0.2) on the bottom of his cell.
     let (cx, cy) = ((e.x + e.foot_x - 1) as f32, (e.y + e.foot_y - 1) as f32);
+    let corner = Vec2::new(cx * CELL_W + CELL_W - 1.0, cy * CELL_H + CELL_H - 1.0);
     // A walker between two cells.
     let (ox, oy) = e.offset();
-    let (ox, oy) = (ox as f32 * CELL_W / UNIT as f32, oy as f32 * CELL_H / UNIT as f32);
-    Vec2::new((cx + rx.min(1.0)) * CELL_W - (rx >= 1.0) as u8 as f32 + ox, (cy + ry.min(1.0)) * CELL_H - (ry >= 1.0) as u8 as f32 + oy)
+    let off = Vec2::new(ox as f32 * CELL_W / UNIT as f32, oy as f32 * CELL_H / UNIT as f32);
+    corner - hot_foot(sprites, &e.type_name) + off
 }
 
 /// Which of the Priest's four events this is.
@@ -335,28 +441,238 @@ pub fn held_anchor(sprites: &Sprites, w: &ns_sim::World, e: &SimEntity) -> Vec2 
     }
 }
 
+/// The frame line labelled `label` of a type.
+fn label_line(sprites: &Sprites, type_name: &str, label: &str) -> Option<usize> {
+    sprites.data.unit(type_name)?.def.frames.iter().position(|f| f.label.eq_ignore_ascii_case(label))
+}
+
+/// Ticks to milliseconds.
+fn ms(ticks: i64) -> i64 {
+    ticks * 1000 / ns_sim::TICK_HZ
+}
+
+/// The four lanes' letters (cannon convention: `L` north, `M` east, `N`
+/// south, `O` west) and a facing's lane.
+const LANES: [u8; 4] = [b'L', b'M', b'N', b'O'];
+fn lane(facing: u8) -> usize {
+    (facing / 2 % 4) as usize
+}
+
+/// A walker's facing (0 north, clockwise, eighths) as one of four ways:
+/// 0 north, 1 east, 2 south, 3 west.
+fn quarter(facing: u8) -> usize {
+    (((facing % 8 + 1) % 8) / 2) as usize
+}
+
+/// The Sun Cannon's frames (`suncannon.type`): at rest down each lane, its
+/// shot down each, and the barrel raised on the way between lanes: up
+/// from the lane (`N2`.. `N4`, `E2`..`E4`, `S1`..`S4`, `W1`..`W4`), upright
+/// across north-south (`NS`) or east-west (`WE`), and two diagonals
+/// turning from one upright to the other.
+const SC_REST: [&str; 4] = ["L01", "M03", "N00", "O02"];
+const SC_FIRE: [&str; 4] = ["L25", "M27", "N24", "O26"];
+const SC_RAISE: [&[&str]; 4] = [&["L11", "L10", "L09"], &["M19", "M18", "M17"], &["N04", "N05", "N06", "N07"], &["O12", "O13", "O14", "O15"]];
+const SC_UPRIGHT: [&str; 4] = ["P08", "P16", "P08", "P16"];
+
+/// The frames a Sun Cannon steps through turning from lane `a` to lane
+/// `b` (0 north, clockwise), ending at rest down `b`: one each 0.2 s,
+/// as many as [`ns_sim::world::SUN_CANNON_TURN`] counts
+/// (`sunCannonNextFrameTable`).
+pub fn sun_cannon_path(a: usize, b: usize) -> Vec<&'static str> {
+    if a == b {
+        return vec![SC_REST[b]];
+    }
+    let mut p: Vec<&str> = SC_RAISE[a].to_vec();
+    p.push(SC_UPRIGHT[a]);
+    if a % 2 != b % 2 {
+        // NNE/SSW, ENE/WSW, WNW/ESE, NNW/SSE.
+        let (nne, ene, wnw, nnw) = ("P22", "P23", "P20", "P21");
+        let diag: [&str; 2] = match (a, b) {
+            (0, 1) | (2, 3) => [nne, ene],
+            (1, 0) | (3, 2) => [ene, nne],
+            (0, 3) | (2, 1) => [nnw, wnw],
+            _ => [wnw, nnw],
+        };
+        p.extend(diag);
+        p.push(SC_UPRIGHT[b]);
+    }
+    p.extend(SC_RAISE[b].iter().rev());
+    p.push(SC_REST[b]);
+    p
+}
+
+/// A gun's frame: at rest down its lane (or orientation), or stepping
+/// its fire animation from where [`ns_sim::world::FireAnim`] began, at
+/// the paces the sim keeps ([`ns_sim::world::fire_animation`]).
+fn gun_frame(sprites: &Sprites, tf: &crate::sprites::TypeFrames, e: &SimEntity, tick: u64) -> Option<usize> {
+    let t = e.type_name.as_str();
+    let since = e.fire_anim.map(|a| (a, tick.saturating_sub(a.start) as i64));
+    let lane_v = tf.by_side.get(&LANES[lane(e.facing)]);
+    let pick = |v: &Vec<usize>, k: usize| v.get(k.min(v.len() - 1)).copied();
+    if t.eq_ignore_ascii_case("rainCannon") {
+        // Three frames, 0.08 s each, a shot on the last.
+        let k = since.filter(|&(_, s)| ms(s) < 240).map_or(0, |(_, s)| (ms(s) / 80) as usize);
+        return lane_v.and_then(|v| pick(v, k));
+    }
+    if t.eq_ignore_ascii_case("thunderCannon") {
+        // At rest while it charges (its "suck" frames drawn over it, see
+        // [`overlay_line`]), then its last two, the shot on the last.
+        let k = thunder_cannon_step(e, tick);
+        return lane_v.and_then(|v| pick(v, if k >= 7 { k } else { 0 }));
+    }
+    if t.eq_ignore_ascii_case("thunderArcher") {
+        // Lit as it strikes.
+        let v = tf.by_side.get(&b'A')?;
+        return pick(v, since.is_some_and(|(_, s)| ms(s) < 250) as usize);
+    }
+    if t.eq_ignore_ascii_case("sunCannon") {
+        let to = lane(e.facing);
+        let label = match since {
+            Some((a, s)) if s < a.turn => {
+                let path = sun_cannon_path(a.from.rem_euclid(4) as usize, to);
+                path[((s / (ns_sim::TICK_HZ / 5)) as usize).min(path.len() - 1)]
+            }
+            // The shot: 0.07 s.
+            Some((a, s)) if s - a.turn < 2 => SC_FIRE[to],
+            _ => SC_REST[to],
+        };
+        return label_line(sprites, t, label);
+    }
+    if t.eq_ignore_ascii_case("windArcher") {
+        // Twenty orientations, five a lane (`L00`..`O04`); after each
+        // lane's five, four frames each winding back (`P05`..).
+        let built = ns_sim::world::crossbow_orientation(lane(e.facing) as i64 * 90_000);
+        let cur = if e.spin > 0 { e.spin - 1 } else { built };
+        let rest = |o: i64| format!("{}{:02}", LANES[(o / 5) as usize] as char, o % 5);
+        let label = match since {
+            Some((a, s)) if s < a.turn => {
+                let fwd = (cur - a.from).rem_euclid(20);
+                let dir = if fwd <= 10 { 1 } else { -1 };
+                rest((a.from + dir * (s / ns_sim::world::CROSSBOW_TURN)).rem_euclid(20))
+            }
+            Some((a, s)) if ms(s - a.turn) < 800 => format!("P{:02}", (cur / 5) * 25 + 5 + (cur % 5) * 4 + ms(s - a.turn) / 200),
+            _ => rest(cur),
+        };
+        return label_line(sprites, t, &label);
+    }
+    lane_v.map(|v| v[0]).or(Some(tf.default))
+}
+
+/// Where the Thunder Cannon is in its nine-frame cluster: 0 at rest, then
+/// one a frame each 0.5 s from 1, letting go on the last (8), 3.5 s in.
+/// Frames 1 to 6 (`suck`) are the charge, drawn over the rest frame.
+fn thunder_cannon_step(e: &SimEntity, tick: u64) -> usize {
+    e.fire_anim.map(|a| tick.saturating_sub(a.start) as i64).filter(|&s| ms(s) < 3625).map_or(0, |s| 1 + (ms(s) / 500) as usize).min(8)
+}
+
+/// An Aerial Attack Base's frame: it runs its launch as the sim counts
+/// down to the next attacker (one frame each 0.2 s), and stands empty
+/// while its attacker is out.
+fn aviary_frame(tf: &crate::sprites::TypeFrames, e: &SimEntity, w: &ns_sim::World) -> Option<usize> {
+    use ns_sim::world::RAIN_LAUNCH;
+    let v = tf.by_side.get(&b'P')?;
+    let pick = |k: i64| v.get((k.max(0) as usize).min(v.len() - 1)).copied();
+    let out = w.entities.values().any(|f| f.base == Some(e.id));
+    let (cd, step) = (e.cooldown, ns_sim::TICK_HZ / 5);
+    let age = i64::from(e.age);
+    match e.type_name.to_ascii_lowercase().as_str() {
+        "sunaviary" => pick(sun_aviary(e, w).0 as i64),
+        // The Man o' War rises out of its base: frames 0 to 12.
+        "rainaviary" if out || cd > RAIN_LAUNCH => pick(0),
+        "rainaviary" => pick((12 - cd / step).clamp(0, 12)),
+        // The Devil Maker spins while it makes its devil.
+        "windaviary" if out && cd <= 0 => pick(0),
+        "windaviary" => pick(age / 2 % v.len() as i64),
+        _ => pick(0),
+    }
+}
+
+/// The Whirligig's base: its frame, and what is drawn over it. It sways
+/// closed (`P27`..`P30` and back) until the launch, the last
+/// [`SUN_RELAUNCH`](ns_sim::world::SUN_RELAUNCH) ticks before the
+/// Whirligig is made: then its dome opens (`P00`..`P10`, the first 22
+/// ticks) and the Whirligig rises out of it (`P11`..`P26`, small pictures
+/// with no base of their own, drawn over the open dome `P10`). While its
+/// Whirligig is out, it stands closed (`P00`).
+fn sun_aviary(e: &SimEntity, w: &ns_sim::World) -> (usize, Option<usize>) {
+    use ns_sim::world::SUN_RELAUNCH;
+    const OPEN: i64 = 22;
+    if w.entities.values().any(|f| f.base == Some(e.id)) {
+        return (0, None);
+    }
+    let cd = e.cooldown;
+    if cd > SUN_RELAUNCH {
+        let step = (ns_sim::TICK_HZ / 5) as u32;
+        return ([27, 28, 29, 30, 29, 28][(e.age / step % 6) as usize], None);
+    }
+    let t = SUN_RELAUNCH - cd.max(0);
+    if t < OPEN {
+        return ((t / 2).min(10) as usize, None);
+    }
+    let k = 11 + (t - OPEN) * 16 / (SUN_RELAUNCH - OPEN).max(1);
+    (10, Some(k.min(26) as usize))
+}
+
 /// Frame line to show for a unit right now.
-pub fn unit_frame(sprites: &Sprites, kind: Option<Kind>, e: &SimEntity) -> Option<usize> {
+pub fn unit_frame(sprites: &Sprites, kind: Option<Kind>, e: &SimEntity, w: &ns_sim::World) -> Option<usize> {
     let tf = sprites.type_frames(&e.type_name)?;
     let anim = |v: &Vec<usize>, rate: u32| v[(e.age / rate) as usize % v.len()];
+    let name = e.type_name.to_ascii_lowercase();
     // A Growing Ice Tower steps through its frames, one each 40/14 s.
     if e.type_name.eq_ignore_ascii_case(ns_sim::world::GROWING_ICE_TOWER) {
         let v = tf.by_side.get(&b'P')?;
         let k = (e.age as usize * v.len() / (40 * ns_sim::TICK_HZ as usize)).min(v.len() - 1);
         return Some(v[k]);
     }
+    // Trees and Residences (`randframe`) each show one of their frames.
+    if sprites.data.unit(&e.type_name).is_some_and(|u| u.def.flags.iter().any(|f| f.eq_ignore_ascii_case("randframe"))) {
+        let h = (e.id as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 33;
+        return tf.world.get(h as usize % tf.world.len().max(1)).copied();
+    }
     match kind {
-        Some(Kind::Shooter) | Some(Kind::Aviary) | Some(Kind::Blocker) => {
-            // Cannon convention: L north, M east, N south, O west.
-            let side = match e.facing {
-                0 | 1 => b'L',
-                2 | 3 => b'M',
-                4 | 5 => b'N',
-                _ => b'O',
-            };
-            tf.by_side.get(&side).map(|v| v[0]).or(Some(tf.default))
+        Some(Kind::Shooter) => gun_frame(sprites, tf, e, w.tick),
+        Some(Kind::Aviary) if e.complete() => aviary_frame(tf, e, w),
+        Some(Kind::Blocker) => tf.by_side.get(&LANES[lane(e.facing)]).map(|v| v[0]).or(Some(tf.default)),
+        // A Workshop shows its Upgrades (`A`, `B`, `C`); its pieces at work
+        // are drawn over it (`overlay_line`).
+        Some(Kind::Factory) => {
+            let v = tf.by_side.get(&[b'A', b'B', b'C'][(e.upgrades as usize).min(2)]).or_else(|| tf.by_side.get(&b'A'));
+            v.map(|v| v[0]).or(Some(tf.default))
         }
+        // The fence posts shimmer.
+        Some(Kind::Fence) => tf.by_side.get(if name == "thunderfence" { &b'P' } else { &b'A' }).map(|v| anim(v, 2)).or(Some(tf.default)),
         Some(Kind::Priest) | Some(Kind::Mobile) => {
+            if let Some(l) = chant_frame(tf, e, w) {
+                return Some(l);
+            }
+            let walk = |v: &Vec<usize>| if e.moving() { anim(v, 3) } else { v[0] };
+            let q = quarter(e.facing);
+            match name.as_str() {
+                // Four ways, eight steps each (`A` north, `B` east, `C`
+                // south, `D` west).
+                "bulf" => return tf.by_side.get(&(b'A' + q as u8)).map(walk).or(Some(tf.default)),
+                // The crab walks sideways (`A`) east and west, `B` north
+                // and south.
+                "rainwalker" => {
+                    let side = if e.facing % 8 == 0 || e.facing % 8 == 4 { b'B' } else { b'A' };
+                    return tf.by_side.get(&side).map(walk).or(Some(tf.default));
+                }
+                // Four lines each going north, west, south, east (then
+                // its turns), all labelled `A01`.
+                "windwalker" => {
+                    let group = [0, 3, 2, 1][q];
+                    let v: Vec<usize> = tf.world.iter().copied().skip(group * 4).take(4).collect();
+                    return (!v.is_empty()).then(|| walk(&v)).or(Some(tf.default));
+                }
+                // A Dust Devil grows out of the air (`B`), then whirls (`A`).
+                "windflyer" => {
+                    if let Some(b) = tf.by_side.get(&b'B').filter(|b| (e.age as usize) < b.len() * 2) {
+                        return Some(b[e.age as usize / 2]);
+                    }
+                    return tf.by_side.get(&b'A').map(|v| anim(v, 2)).or(Some(tf.default));
+                }
+                _ => {}
+            }
             // Walkers: `A` north, then clockwise (`priest.type`); the walk
             // cycle plays only on the move.
             // An Aerial Attacker has one side, its rotor turning always
@@ -367,12 +683,33 @@ pub fn unit_frame(sprites: &Sprites, kind: Option<Kind>, e: &SimEntity) -> Optio
                 }
             }
             let side = b'A' + e.facing % 8;
-            let frame = |v: &Vec<usize>| if e.moving() { anim(v, 3) } else { v[0] };
-            tf.by_side.get(&side).map(frame).or(Some(tf.default))
+            tf.by_side.get(&side).map(walk).or(Some(tf.default))
         }
         Some(Kind::Geyser) => tf.by_side.get(&b'A').map(|v| anim(v, 3)).or(Some(tf.default)),
+        _ if name == "thundervortex" => tf.by_side.get(&b'B').map(|v| anim(v, 2)).or(Some(tf.default)),
         _ => Some(tf.default),
     }
+}
+
+/// A Priest at his rune's place by his own Altar, in a Sacrifice, chants
+/// (`priest.type`'s `K` to `O`, "CHANT - n bridges gone", for the runes
+/// lit so far): once through, its 18 frames spread over his settling time
+/// there (`chantTimes`, [`ns_sim::world::chant_ticks`]), then again and
+/// again while the rune is raised.
+fn chant_frame(tf: &crate::sprites::TypeFrames, e: &SimEntity, w: &ns_sim::World) -> Option<usize> {
+    if e.moving() || e.stunned || e.held_by.is_some() {
+        return None;
+    }
+    let a = w.entities.values().find(|a| {
+        a.owner.is_some()
+            && a.owner == e.owner
+            && w.rules.get(&a.type_name).is_some_and(|r| r.kind == Kind::Altar)
+            && w.chant_cell(a.id) == Some((e.x, e.y))
+    })?;
+    let v = tf.by_side.get(&(b'K' + a.runes.clamp(0, 4) as u8))?;
+    let settle = ns_sim::world::chant_ticks(a.runes).max(1);
+    let t = if a.stage < settle { a.stage } else { (a.stage - settle) % settle };
+    v.get((t * v.len() as i64 / settle) as usize).copied()
 }
 
 /// The Altar is drawn as the original's two parts. Its ring is
@@ -453,7 +790,7 @@ pub fn sync_units(
         let chained = w.chained_to(e).and_then(|a| w.entities.get(&a)).filter(|_| art.is_some());
         let (art_type, line) = match art {
             Some((t, l)) => (t, l),
-            None => match unit_frame(&sprites, kind, e) {
+            None => match unit_frame(&sprites, kind, e, w) {
                 Some(l) => (e.type_name.clone(), l),
                 None => continue,
             },
@@ -492,7 +829,16 @@ pub fn sync_units(
         if gumps.hide_buildings && kind != Some(Kind::Mobile) && kind != Some(Kind::Geyser) {
             color = color.with_alpha(color.alpha() * 0.3);
         }
-        let z = depth(if kind == Some(Kind::Mobile) { Z_AIR } else { Z_UNITS }, anchor.y) + if chained.is_some() { 0.001 } else { 0.0 };
+        // The Altar's ring lies at bridge level (`dais.type`: `zorder =
+        // "zoBRIDGE"`), under whoever walks round it, as the Priest does
+        // at the Sacrifice; a captive on it (`altar.type`) stands among
+        // the units.
+        let band = if art_type == "dais" {
+            Z_CONNECTOR
+        } else {
+            band_of(w, e)
+        };
+        let z = depth(band, anchor.y) + if chained.is_some() { 0.001 } else { 0.0 };
         let entry = state.units.get(&e.id).copied();
         match entry {
             Some((ent, sh)) => {
@@ -565,6 +911,86 @@ pub fn sync_runes(mut commands: Commands, game: Res<Game>, mut sprites: ResMut<S
     }
 }
 
+/// What is drawn over a unit's base frame (`baseframe`): the Sun Disc
+/// Thrower's arm, a Temple's whirl, the Thunder Cannon's charge.
+#[derive(Component)]
+pub struct ArmSprite;
+
+/// The Sun Disc Thrower's arm: sixteen ways curled (`P00`..`P15`) and
+/// sixteen flung out (`P16`..`P31`). `GunAnim`'s turn step picks the
+/// frame from the disc's angle (counterclockwise from east),
+/// `round((360 - a) * 16 / 360)`, two steps on into the second set while
+/// the arm is flung out.
+pub fn disc_arm_line(e: &SimEntity, tick: u64) -> usize {
+    let (angle, flung) = match e.fire_anim {
+        Some(a) => ns_sim::world::disc_pose(a.dx, a.dy, a.from, tick.saturating_sub(a.start) as i64),
+        None => (if e.spin > 0 { e.spin - 1 } else { ns_sim::world::DISC_REST }, false),
+    };
+    let step = (((360_000 - angle) * 16 + 180_000) / 360_000).rem_euclid(16) as usize;
+    if flung { 16 + (step + 2) % 16 } else { step }
+}
+
+/// The line drawn over a unit's base, if any: the Disc Thrower's arm, the
+/// Thunder Cannon's charge, the Rain Temple's whirl (`B`) and the Wind
+/// Temple's (`A`).
+fn overlay_line(sprites: &Sprites, e: &SimEntity, w: &ns_sim::World) -> Option<usize> {
+    let tick = w.tick;
+    let t = e.type_name.to_ascii_lowercase();
+    let side = match t.as_str() {
+        "sunaviary" => {
+            let k = sun_aviary(e, w).1?;
+            return sprites.type_frames(&t)?.by_side.get(&b'P')?.get(k).copied();
+        }
+        "sunarcher" => return Some(disc_arm_line(e, tick)),
+        "thundercannon" => {
+            let k = thunder_cannon_step(e, tick);
+            let v = sprites.type_frames(&t)?.by_side.get(&LANES[lane(e.facing)])?;
+            return (1..=6).contains(&k).then(|| v.get(k).copied()).flatten();
+        }
+        "rainvortex" => b'B',
+        "windvortex" => b'A',
+        // A Workshop at work: its line's first frame is the building
+        // (`baseframe`), the rest small pieces drawn over it in turn
+        // (`sunFactory` A02..A04, `rainFactory` A02..A03).
+        _ if t.ends_with("factory") => {
+            if e.work.is_empty() {
+                return None;
+            }
+            let tf = sprites.type_frames(&t)?;
+            let v = tf.by_side.get(&[b'A', b'B', b'C'][(e.upgrades as usize).min(2)]).or_else(|| tf.by_side.get(&b'A'))?;
+            return (v.len() > 1).then(|| v[1 + (e.age / 4) as usize % (v.len() - 1)]);
+        }
+        _ => return None,
+    };
+    let v = sprites.type_frames(&t)?.by_side.get(&side)?;
+    Some(v[(e.age / 2) as usize % v.len()])
+}
+
+pub fn sync_arms(
+    mut commands: Commands,
+    game: Res<Game>,
+    mut sprites: ResMut<Sprites>,
+    mut images: ResMut<Assets<Image>>,
+    state: Res<ViewState>,
+    bases: Query<&Sprite, Without<ArmSprite>>,
+    old: Query<Entity, With<ArmSprite>>,
+) {
+    for e in &old {
+        commands.entity(e).despawn();
+    }
+    let w = &game.world;
+    for e in w.entities.values().filter(|e| e.complete()) {
+        let Some(line) = overlay_line(&sprites, e, w) else { continue };
+        // It shows as its base does (faded, hidden, tinted).
+        let Some(color) = state.units.get(&e.id).and_then(|(b, _)| bases.get(*b).ok()).map(|s| s.color) else { continue };
+        let colour = e.owner.and_then(|o| w.player(o)).map_or(0, |p| ns_sim::mapgen::color_index(&p.color));
+        let Some(img) = sprites.get_colored(&mut images, &e.type_name, line, colour) else { continue };
+        let anchor = unit_anchor(&sprites, e);
+        let c = img.center(anchor);
+        commands.spawn((Sprite { image: img.handle.clone(), color, ..default() }, Transform::from_xyz(c.x, c.y, depth(Z_UNITS, anchor.y) + 0.002), ArmSprite));
+    }
+}
+
 /// The fields between fence posts, cell by cell in `fenceShield.type`'s
 /// art (`J` north-south, `K` east-west): the Barricade's force field, the
 /// Acid Barricade's green, the Arc Spire's flickering pulse.
@@ -595,27 +1021,23 @@ pub fn sync_fields(mut commands: Commands, game: Res<Game>, mut sprites: ResMut<
     }
 }
 
-/// Owner banners: a small coloured marker on each owned building.
+/// Damage bars over hurt owned units. Units carry no owner marker: they
+/// show their owner in their own colours, and the original's ownership
+/// markers (`useBanners`, F7) are `playerBanner` flags on islands, not yet
+/// drawn here.
 #[derive(Component)]
 pub struct OwnerMark;
 
-pub fn sync_marks(mut commands: Commands, game: Res<Game>, gumps: Res<crate::gump::Gumps>, old: Query<Entity, With<OwnerMark>>) {
+pub fn sync_marks(mut commands: Commands, game: Res<Game>, old: Query<Entity, With<OwnerMark>>) {
     for e in &old {
         commands.entity(e).despawn();
     }
     let w = &game.world;
     for e in w.entities.values() {
-        let Some(p) = e.owner.and_then(|o| w.player(o)) else { continue };
-        let x = e.x as f32 * CELL_W + 3.0;
-        let y = (e.y + e.foot_y) as f32 * CELL_H - 3.0;
-        let hp = w.rules.get(&e.type_name).map(|r| e.hp as f32 / r.max_hp_milli.max(1) as f32).unwrap_or(1.0);
-        if !gumps.hide_ownership {
-            commands.spawn((
-                Sprite { color: player_color(&p.color), custom_size: Some(Vec2::new(4.0, 4.0)), ..default() },
-                Transform::from_xyz(x, -y, 40.0),
-                OwnerMark,
-            ));
+        if e.owner.and_then(|o| w.player(o)).is_none() {
+            continue;
         }
+        let hp = w.rules.get(&e.type_name).map(|r| e.hp as f32 / r.max_hp_milli.max(1) as f32).unwrap_or(1.0);
         if hp < 0.999 {
             let width = e.foot_x as f32 * CELL_W - 4.0;
             commands.spawn((
@@ -636,7 +1058,8 @@ pub fn sync_marks(mut commands: Commands, game: Res<Game>, gumps: Res<crate::gum
     }
 }
 
-/// A Storm Crystal over the head of each walker carrying one.
+/// A Storm Crystal over the head of each walker carrying one (and the
+/// force field round a captive, and a Spell's bomb counting down).
 #[derive(Component)]
 pub struct CargoSprite;
 
@@ -661,9 +1084,20 @@ pub fn sync_cargo(
         let c = img.center(a);
         commands.spawn((
             Sprite { image: img.handle.clone(), color: Color::srgba(1.0, 1.0, 1.0, 0.8), ..default() },
-            Transform::from_xyz(c.x, c.y, depth(Z_AIR, a.y + 31.0)),
+            Transform::from_xyz(c.x, c.y, depth(band_of(w, e), a.y + 31.0)),
             CargoSprite,
         ));
+    }
+    // A Spell being cast: the bomb the transport drops (`requestDrop`), its
+    // type's default frame, lying at its feet through the countdown
+    // (`bombCountdown`, [`ns_sim::world::CAST`]) until it goes off.
+    for e in w.entities.values().filter(|e| e.casting > 0) {
+        let Some(spell) = e.spell.as_deref() else { continue };
+        let Some(line) = sprites.type_frames(spell).map(|t| t.default) else { continue };
+        let Some(img) = sprites.get(&mut images, spell, line, false) else { continue };
+        let a = unit_anchor(&sprites, e);
+        let c = img.center(a);
+        commands.spawn((Sprite::from_image(img.handle.clone()), Transform::from_xyz(c.x, c.y, depth(band_of(w, e), a.y + 1.0)), CargoSprite));
     }
     let line = sprites.type_frames("nugget").map(|t| t.default);
     let Some(img) = line.and_then(|l| sprites.get(&mut images, "nugget", l, false)) else { return };
@@ -671,7 +1105,7 @@ pub fn sync_cargo(
     for e in w.entities.values().filter(|e| e.cargo > 0 && w.rules.get(&e.type_name).is_some_and(|r| r.walker)) {
         let a = unit_anchor(&sprites, e) - Vec2::new(0.0, 22.0);
         let c = img.center(a);
-        commands.spawn((Sprite::from_image(img.handle.clone()), Transform::from_xyz(c.x, c.y, depth(Z_AIR, a.y + 30.0)), CargoSprite));
+        commands.spawn((Sprite::from_image(img.handle.clone()), Transform::from_xyz(c.x, c.y, depth(band_of(w, e), a.y + 30.0)), CargoSprite));
     }
 }
 
@@ -728,13 +1162,22 @@ pub fn consume_events(
     let cell = |x: i32, y: i32| Vec2::new(x as f32 * CELL_W + CELL_W / 2.0, -(y as f32 * CELL_H + CELL_H / 2.0));
     for ev in events {
         match ev {
+            // A shot lands in an explosion of `anim.type`: a puff of dust
+            // on a Sun Barricade's field ("used when fence gets hit"),
+            // a medium one for the Thunder Cannon's bolt, else a small one.
             Event::Hit { x, y, kind } => {
-                let effect = if kind.contains("thunder") { "bombExplodeMedium" } else { "bombExplodeSmall" };
-                spawn_effect(&mut commands, &sprites, effect, Vec2::new(x as f32 * CELL_W / UNIT as f32, y as f32 * CELL_H / UNIT as f32));
+                let side = if kind.eq_ignore_ascii_case("fenceShield") {
+                    ANIM_PUFF
+                } else if kind.to_ascii_lowercase().contains("thunder") {
+                    ANIM_MEDIUM
+                } else {
+                    ANIM_SMALL
+                };
+                spawn_anim(&mut commands, &sprites, side, Vec2::new(x as f32 * CELL_W / UNIT as f32, y as f32 * CELL_H / UNIT as f32));
             }
             Event::Destroyed { type_name, owner, x, y, .. } => {
                 let anchor = Vec2::new(x as f32 * CELL_W + 16.0, y as f32 * CELL_H + 11.0);
-                spawn_effect(&mut commands, &sprites, "bombExplodeLarge", anchor);
+                spawn_anim(&mut commands, &sprites, ANIM_LARGE, anchor);
                 placed.push(("bigExplosion.wav".into(), cell(x, y)));
                 if owner == Some(me) {
                     game.last_lost = Some((x, y));
@@ -751,7 +1194,14 @@ pub fn consume_events(
             }
             Event::SpellCast { spell, x, y, .. } => {
                 let at = Vec2::new(x as f32 * CELL_W / UNIT as f32, y as f32 * CELL_H / UNIT as f32);
-                spawn_effect(&mut commands, &sprites, &spell, at);
+                // The Explode Spells' own art is only their menu icon
+                // (`spells.gif`): they go off as explosions of their size.
+                match spell.to_ascii_lowercase().as_str() {
+                    "bombexplodesmall" => spawn_anim(&mut commands, &sprites, ANIM_SMALL, at),
+                    "bombexplodemedium" => spawn_anim(&mut commands, &sprites, ANIM_MEDIUM, at),
+                    "bombexplodelarge" => spawn_anim(&mut commands, &sprites, ANIM_LARGE, at),
+                    _ => spawn_effect(&mut commands, &sprites, &spell, at),
+                }
                 if let Some(snd) = sprites.data.unit(&spell).and_then(|u| u.def.string("fireSound").map(String::from)) {
                     placed.push((snd, cell((x / UNIT) as i32, (y / UNIT) as i32)));
                 }
@@ -824,7 +1274,12 @@ pub fn consume_events(
             }
             Event::BridgePlaced { player, .. } if player == me => sounds.push("bridgeHardenCast.wav".into()),
             Event::BridgeFell { x, y } => placed.push(("bridgeFall.WAV".into(), cell(x, y))),
-            Event::Rejected { player, reason } if player == me => game.say(now, reason),
+            Event::Rejected { player, reason } if player == me => {
+                if reason.starts_with("Your Priest can't reach") {
+                    write_altar_debug(&game.world, me);
+                }
+                game.say(now, reason)
+            }
             Event::Defeated { player } => {
                 let text = if player == me {
                     "Your high priest has fallen".to_string()
@@ -968,9 +1423,25 @@ pub fn sound_bytes(data: &ns_formats::GameData, name: &str) -> Option<Vec<u8>> {
     data.vfs.read(&found)
 }
 
+/// `anim.type`'s explosions: very large (`A`), medium (`B`), a puff of
+/// dust (`C`) and small (`D`).
+const ANIM_LARGE: u8 = b'A';
+const ANIM_MEDIUM: u8 = b'B';
+const ANIM_PUFF: u8 = b'C';
+const ANIM_SMALL: u8 = b'D';
+
+/// One of `anim.type`'s explosions, played once at `anchor`.
+fn spawn_anim(commands: &mut Commands, sprites: &Sprites, side: u8, anchor: Vec2) {
+    let Some(frames) = sprites.type_frames("anim").and_then(|tf| tf.by_side.get(&side)).cloned() else { return };
+    spawn_frames(commands, "anim", frames, anchor);
+}
+
 fn spawn_effect(commands: &mut Commands, sprites: &Sprites, type_name: &str, anchor: Vec2) {
     let Some(tf) = sprites.type_frames(type_name) else { return };
-    let frames = tf.world.clone();
+    spawn_frames(commands, type_name, tf.world.clone(), anchor);
+}
+
+fn spawn_frames(commands: &mut Commands, type_name: &str, frames: Vec<usize>, anchor: Vec2) {
     if frames.is_empty() {
         return;
     }
@@ -1075,6 +1546,24 @@ pub fn ambience(
 mod tests {
     use super::*;
     use rodio::Source;
+
+    /// The Sun Cannon's turns take as many 0.2 s steps as the sim counts,
+    /// each through frames the type has, ending at rest down the new lane.
+    #[test]
+    fn sun_cannon_paths_match_the_turn_table() {
+        for a in 0..4 {
+            for b in (0..4).filter(|&b| b != a) {
+                let p = sun_cannon_path(a, b);
+                assert_eq!(p.len() as i64, ns_sim::world::SUN_CANNON_TURN[a][b], "{a} to {b}: {p:?}");
+                assert_eq!(*p.last().unwrap(), SC_REST[b]);
+                let mut back = sun_cannon_path(b, a);
+                back.pop();
+                back.reverse();
+                back.push(SC_REST[b]);
+                assert_eq!(back, p, "{a} to {b} retraces {b} to {a}");
+            }
+        }
+    }
 
     /// Left and right output level of a board sound at `at` (board
     /// coordinates) with the camera at `cam`, run through rodio's

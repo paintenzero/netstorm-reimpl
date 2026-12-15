@@ -419,6 +419,14 @@ impl UnitRules {
         // The Golem has no `cost`: it is free.
         (unit || self.transport() && self.speed > 0) && self.has_art
     }
+
+    /// What its owner may Salvage ("You may Salvage any unit"): whatever
+    /// can be built, and the Temples and Workshops a Priest raises (the
+    /// original warns before those go, `SalvageVortex` and `SalvageInf`).
+    /// Not the Priest, nor his Altar.
+    pub fn salvageable(&self) -> bool {
+        self.buildable() || (self.temple || self.workshop || self.outpost) && self.has_art
+    }
 }
 
 /// A theme's Energy letter (`wrts`); a type without a theme

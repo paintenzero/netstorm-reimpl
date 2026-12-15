@@ -49,3 +49,7 @@ d/
 # Local settings
 options.ini
 .env
+
+# Saved progress and debug dumps written beside the game
+profile.ini
+altar-debug.txt

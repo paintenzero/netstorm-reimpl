@@ -43,13 +43,14 @@ pub struct Line {
     pub icon: Option<(String, String)>,
     /// The first link on the line; clicking the line follows it.
     pub link: Option<String>,
-    /// A picture inside the line (type, frame) after this many characters.
-    pub inline: Option<(String, String, usize)>,
+    /// Pictures inside the line (type, frame), each after this many
+    /// characters, in order.
+    pub inline: Vec<(String, String, usize)>,
 }
 
 impl Line {
     fn new(kind: LineKind) -> Self {
-        Self { kind, spans: Vec::new(), icon: None, link: None, inline: None }
+        Self { kind, spans: Vec::new(), icon: None, link: None, inline: Vec::new() }
     }
     pub fn text(&self) -> String {
         self.spans.iter().map(|s| s.0.as_str()).collect()
@@ -330,14 +331,21 @@ impl Parser {
             last.0 = last.0.trim_end().to_string();
         }
         let mut seen = 0;
+        let mut k = 0;
         for sp in &mut l.spans {
-            if let Some(i) = sp.0.find(INLINE_MARK) {
-                if let Some(inl) = l.inline.as_mut() {
-                    inl.2 = seen + sp.0[..i].chars().count();
+            let mut kept = String::with_capacity(sp.0.len());
+            for ch in sp.0.chars() {
+                if ch == INLINE_MARK {
+                    if let Some(inl) = l.inline.get_mut(k) {
+                        inl.2 = seen;
+                    }
+                    k += 1;
+                } else {
+                    kept.push(ch);
+                    seen += 1;
                 }
-                sp.0 = sp.0.replace(INLINE_MARK, "");
             }
-            seen += sp.0.chars().count();
+            sp.0 = kept;
         }
         if !l.is_empty() {
             self.lines.push(l);
@@ -369,10 +377,10 @@ impl Parser {
         let (ty, frame) = spec.split_once('.').unwrap_or((spec, "0"));
         if self.cur.is_empty() && self.cur.icon.is_none() {
             self.cur.icon = Some((ty.to_string(), frame.to_string()));
-        } else if self.cur.inline.is_none() {
+        } else {
             // Marked in the text; `flush` turns the mark into an offset once
             // the spaces are collapsed.
-            self.cur.inline = Some((ty.to_string(), frame.to_string(), 0));
+            self.cur.inline.push((ty.to_string(), frame.to_string(), 0));
             self.text(&INLINE_MARK.to_string());
         }
     }
@@ -537,7 +545,10 @@ Not here."##;
         let wind = doc.lines.iter().find(|l| l.text().contains("Wind")).unwrap();
         assert_eq!(wind.icon, Some(("mana".into(), "4".into())));
         let sym = parse("<p>\n   The   symbol is <!\"mana.5\">.", &|_| false, &Vec::new);
-        assert_eq!(sym.lines[0].inline, Some(("mana".into(), "5".into(), 14)));
+        assert_eq!(sym.lines[0].inline, vec![("mana".into(), "5".into(), 14)]);
+        let two = parse("<p>\nA lit icon <!\"mana.7\">\nmeans yes.  A gray icon <!\"mana.3\"> means no.", &|_| false, &Vec::new);
+        assert_eq!(two.lines[0].inline, vec![("mana".into(), "7".into(), 11), ("mana".into(), "3".into(), 35)]);
+        assert_eq!(two.lines[0].text(), "A lit icon  means yes. A gray icon  means no.");
         assert_eq!(sym.lines[0].text(), "The symbol is .");
         assert!(texts.iter().any(|t| t == "Mission only"));
         let off = parse(body, &|_| false, &Vec::new);

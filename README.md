@@ -73,8 +73,9 @@ netstorm --mission surrounded     # jump straight into a campaign mission
 netstorm --help                   # every option
 ```
 
-Your settings are saved in `options.ini` in the settings folder
-(`%APPDATA%\NetStorm Engine` on Windows).
+Your settings and campaign progress are saved in `options.ini`, and the
+multiplayer record in `profile.ini`, both in the game's folder beside
+`netstorm.exe`.
 
 ## Multiplayer
 
