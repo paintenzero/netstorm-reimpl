@@ -67,59 +67,6 @@ fn band_of(w: &ns_sim::World, e: &SimEntity) -> f32 {
     }
 }
 
-/// When the Priest cannot reach his place at an Altar: a map of the
-/// cells round `me`'s Altars to `altar-debug.txt` (in the working
-/// folder), to see what is in his way. `A` Altar cell he may cross, `X`
-/// Altar cell he may not, `f` edge farm, `#` other building, `w` a
-/// walker, `.` ground, `=` bridge, space sky; `P` the Priest, `c` his
-/// chant place; capitals for cells he may stand on, `!` after a cell he
-/// may not.
-fn write_altar_debug(w: &ns_sim::World, me: ns_sim::PlayerId) {
-    use std::fmt::Write as _;
-    let priest = w.entities.values().find(|e| e.owner == Some(me) && w.rules.get(&e.type_name).is_some_and(|r| r.kind == Kind::Priest));
-    let mut out = String::new();
-    let _ = writeln!(out, "tick {} mission-independent dump", w.tick);
-    if let Some(p) = priest {
-        let _ = writeln!(out, "priest {} at ({}, {}) job {:?} moving {} stunned {} path {:?}", p.id, p.x, p.y, p.job, p.moving(), p.stunned, p.path);
-    }
-    for a in w.entities.values().filter(|a| a.owner == Some(me) && w.rules.get(&a.type_name).is_some_and(|r| r.kind == Kind::Altar)) {
-        let chant = w.chant_cell(a.id);
-        let _ = writeln!(out, "altar {} {} at ({}, {}) foot {}x{} runes {} stage {} chant {:?} platform {:?}", a.id, a.type_name, a.x, a.y, a.foot_x, a.foot_y, a.runes, a.stage, chant, w.platform(a.id));
-        for y in a.y - 4..a.y + a.foot_y + 4 {
-            let mut row = format!("{y:4} ");
-            for x in a.x - 4..a.x + a.foot_x + 4 {
-                let Some(c) = w.cell(x, y) else {
-                    row.push_str("  ");
-                    continue;
-                };
-                let ch = if priest.is_some_and(|p| (p.x, p.y) == (x, y)) {
-                    'P'
-                } else if chant == Some((x, y)) {
-                    'c'
-                } else if c.farm {
-                    'f'
-                } else if c.occupant == Some(a.id) {
-                    if priest.is_some_and(|p| w.walkable(x, y, p.id)) { 'A' } else { 'X' }
-                } else if c.walker.is_some() || c.occupant.is_some_and(|o| w.entities.get(&o).is_some_and(|e| w.rules.get(&e.type_name).is_some_and(|r| r.walker))) {
-                    'w'
-                } else if c.occupant.is_some() {
-                    '#'
-                } else {
-                    match c.ground {
-                        Ground::Sky => ' ',
-                        Ground::Bridge(_) => '=',
-                        _ => '.',
-                    }
-                };
-                row.push(ch);
-                row.push(if priest.is_some_and(|p| !w.walkable(x, y, p.id)) && ch != ' ' { '!' } else { ' ' });
-            }
-            let _ = writeln!(out, "{row}");
-        }
-    }
-    let _ = std::fs::write("altar-debug.txt", out);
-}
-
 /// Painter's depth inside a band from the anchor's screen row.
 fn depth(band: f32, anchor_y_px: f32) -> f32 {
     band + anchor_y_px * 0.001
@@ -1274,12 +1221,7 @@ pub fn consume_events(
             }
             Event::BridgePlaced { player, .. } if player == me => sounds.push("bridgeHardenCast.wav".into()),
             Event::BridgeFell { x, y } => placed.push(("bridgeFall.WAV".into(), cell(x, y))),
-            Event::Rejected { player, reason } if player == me => {
-                if reason.starts_with("Your Priest can't reach") {
-                    write_altar_debug(&game.world, me);
-                }
-                game.say(now, reason)
-            }
+            Event::Rejected { player, reason } if player == me => game.say(now, reason),
             Event::Defeated { player } => {
                 let text = if player == me {
                     "Your high priest has fallen".to_string()

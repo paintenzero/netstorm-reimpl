@@ -50,6 +50,5 @@ d/
 options.ini
 .env
 
-# Saved progress and debug dumps written beside the game
+# Saved progress written beside the game
 profile.ini
-altar-debug.txt

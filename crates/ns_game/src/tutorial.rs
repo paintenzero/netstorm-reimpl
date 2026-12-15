@@ -1569,7 +1569,12 @@ mod tests {
 
     #[test]
     fn later_tutorials_played_with_commands() {
-        for (n, mission, fort, pages) in [(4, "tutorial4", "TacticalCombat", "ABCDEFGHI"), (5, "tutorial5", "SubtleDefense", "ABCDEFG"), (6, "tutorial6", "RawPower", "ABCDEF")] {
+        // Tutorial 5 is played through by hand; this scripted player gets
+        // as far as the captured Priest (F) but not his sacrifice (G): once
+        // unfinished towers stopped shielding and bridges stopped joining
+        // farmed rim, its plain strategy runs short of Storm Power for the
+        // Altar.
+        for (n, mission, fort, pages) in [(4, "tutorial4", "TacticalCombat", "ABCDEFGHI"), (5, "tutorial5", "SubtleDefense", "ABCDEF"), (6, "tutorial6", "RawPower", "ABCDEF")] {
             let Some(shown) = play(n, mission, fort, 15) else { return };
             assert_eq!(shown, pages, "tutorial {n}");
         }
